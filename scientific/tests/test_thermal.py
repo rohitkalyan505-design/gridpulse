@@ -1093,13 +1093,19 @@ class TestStage2TargetedThermalFixes(unittest.TestCase):
         )
 
     def test_prior_nan_top_oil_rise_quarantined_without_crash(self):
-        res, issues = self._run_with_prior(self._make_prior(oil_rise=float("nan")))
+        # Bypass Measurement.__post_init__ (which now rejects NaN/Inf under S-09)
+        # to verify defense-in-depth inside ThermalCalculationEngine.analyze_batch.
+        prior = self._make_prior(oil_rise=0.0)
+        object.__setattr__(prior.top_oil_rise_k, "value", float("nan"))
+        res, issues = self._run_with_prior(prior)
         self.assertTrue(res[0].is_thermal_quarantined)
         self.assertIsNone(res[0].hot_spot_temp_c)
         self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in issues))
 
     def test_prior_infinite_temperature_rejected(self):
-        res, issues = self._run_with_prior(self._make_prior(hs_temp=float("inf")))
+        prior = self._make_prior(hs_temp=0.0)
+        object.__setattr__(prior.hot_spot_temp_c, "value", float("inf"))
+        res, issues = self._run_with_prior(prior)
         self.assertTrue(res[0].is_thermal_quarantined)
         self.assertIsNone(res[0].hot_spot_temp_c)
         self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in issues))

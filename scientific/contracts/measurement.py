@@ -9,12 +9,26 @@ Defines:
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
+import math
 from typing import Any, Dict, Generic, Optional, TypeVar
 
 from scientific.contracts.enums import EvidenceClassification, MeasurementQuality
 
 T = TypeVar("T")
+
+
+def _validate_strict_utc_timestamp(ts: datetime, label: str) -> None:
+    """Enforces that ts is a timezone-aware datetime with UTC offset strictly timedelta(0)."""
+    if not isinstance(ts, datetime):
+        raise ValueError(f"{label} must be a datetime instance, got {type(ts).__name__}.")
+    if ts.tzinfo is None:
+        raise ValueError(f"{label} '{ts}' must be timezone-aware strictly UTC (offset +00:00).")
+    offset = ts.tzinfo.utcoffset(ts)
+    if offset is None or offset != timedelta(0):
+        raise ValueError(
+            f"{label} '{ts}' must be strictly UTC (offset +00:00), got offset {offset!r}."
+        )
 
 
 @dataclass(frozen=True)
@@ -81,11 +95,14 @@ class Measurement(Generic[T]):
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        # Validate timestamp timezone awareness
-        if self.timestamp.tzinfo is None or self.timestamp.tzinfo.utcoffset(self.timestamp) is None:
-            raise ValueError(
-                f"Measurement timestamp '{self.timestamp}' must be timezone-aware (strictly UTC)."
-            )
+        # Validate timestamp is timezone-aware strictly UTC (offset == 0)
+        _validate_strict_utc_timestamp(self.timestamp, "Measurement timestamp")
+
+        # Validate numeric values (reject booleans, NaN, and +/- infinity)
+        if isinstance(self.value, bool):
+            raise ValueError(f"Measurement value must not be a boolean, got {self.value!r}.")
+        if isinstance(self.value, (int, float)) and not math.isfinite(self.value):
+            raise ValueError(f"Measurement numeric value must be finite, got {self.value!r}.")
 
         # Enforce missing-data representation contract
         if self.quality == MeasurementQuality.MISSING:
@@ -110,9 +127,7 @@ class Measurement(Generic[T]):
         reason: str = "Telemetry not provided"
     ) -> "Measurement[None]":
         """Factory for explicitly creating a missing measurement conforming to scientific invariants."""
-        # Ensure UTC timezone
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        _validate_strict_utc_timestamp(timestamp, "Measurement.create_missing timestamp")
         return cls(
             value=None,
             unit=unit,

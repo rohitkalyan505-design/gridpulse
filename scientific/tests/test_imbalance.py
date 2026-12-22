@@ -225,9 +225,11 @@ class TestGroup1MagnitudeImbalance(unittest.TestCase):
         self.assertIsNone(res)
         self.assertTrue(any(i.code == "ERR_PHYSICAL_BOUNDARY" for i in issues))
 
-        # NaN
+        # NaN (bypass Measurement.__post_init__ under S-09 to test engine defense-in-depth)
+        va_nan = make_meas(0.0, "V", ts=self.ts)
+        object.__setattr__(va_nan, "value", float("nan"))
         tp_nan = ThreePhaseQuantity.from_measurements(
-            va=make_meas(float("nan"), "V", ts=self.ts),
+            va=va_nan,
             vb=make_meas(230.0, "V", ts=self.ts),
             vc=make_meas(230.0, "V", ts=self.ts),
             asset_id="TX-01",
@@ -899,8 +901,10 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
 
     def test_f01_missing_or_non_finite_currents_quarantined(self) -> None:
         """Non-finite inputs are quarantined and cannot produce a derating recommendation."""
+        va_nan = make_meas(0.0, "A", ts=self.ts)
+        object.__setattr__(va_nan, "value", float("nan"))
         tp_i = ThreePhaseQuantity.from_measurements(
-            va=make_meas(float("nan"), "A", ts=self.ts),
+            va=va_nan,
             vb=make_meas(100.0, "A", ts=self.ts),
             vc=make_meas(100.0, "A", ts=self.ts),
             asset_id="TX-01",

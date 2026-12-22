@@ -167,14 +167,18 @@ class TestElectricalCalculations(unittest.TestCase):
     # Test 9: Non-Finite Values (NaN / Inf Handled Gracefully)
     # -------------------------------------------------------------------------
     def test_09_non_finite_values(self):
-        p_nan = self._m(float("nan"), "kW")
+        # Bypass Measurement.__post_init__ (which now rejects NaN/Inf under S-09)
+        # to verify defense-in-depth inside electrical calculation functions.
+        p_nan = self._m(0.0, "kW")
+        object.__setattr__(p_nan, "value", float("nan"))
         q = self._m(60.0, "kVAR")
         s, issues = calculate_apparent_power(p_nan, q, self.asset_id, self.now_utc)
 
         self.assertIsNone(s)
         self.assertTrue(any(i.code == "ERR_NON_FINITE_INPUT" for i in issues))
 
-        p_inf = self._m(float("inf"), "kW")
+        p_inf = self._m(0.0, "kW")
+        object.__setattr__(p_inf, "value", float("inf"))
         s_inf = self._m(100.0, "kVA")
         pf, issues_pf = calculate_power_factor(p_inf, s_inf, asset_id=self.asset_id)
         self.assertIsNone(pf)

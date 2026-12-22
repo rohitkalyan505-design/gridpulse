@@ -10,7 +10,7 @@ Defines:
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from typing import Optional
 
 from scientific.contracts.enums import IssueSeverity
@@ -27,7 +27,7 @@ class ProcessingIssue:
     code: str
     message: str
     field_name: Optional[str] = None
-    timestamp: datetime = None
+    timestamp: Optional[datetime] = None
 
     def __post_init__(self) -> None:
         if not self.stage or not self.stage.strip():
@@ -36,10 +36,21 @@ class ProcessingIssue:
             raise ValueError("code must be non-empty.")
         if not self.message or not self.message.strip():
             raise ValueError("message must be non-empty.")
-        if self.timestamp is None:
-            object.__setattr__(self, "timestamp", datetime.now(timezone.utc))
-        elif self.timestamp.tzinfo is None:
-            object.__setattr__(self, "timestamp", self.timestamp.replace(tzinfo=timezone.utc))
+        if self.timestamp is not None:
+            if not isinstance(self.timestamp, datetime):
+                raise ValueError(
+                    f"ProcessingIssue timestamp must be a datetime or None, got {type(self.timestamp).__name__}."
+                )
+            if self.timestamp.tzinfo is None:
+                raise ValueError(
+                    f"ProcessingIssue timestamp '{self.timestamp}' must be timezone-aware strictly UTC (offset +00:00)."
+                )
+            offset = self.timestamp.tzinfo.utcoffset(self.timestamp)
+            if offset is None or offset != timedelta(0):
+                raise ValueError(
+                    f"ProcessingIssue timestamp '{self.timestamp}' must be strictly UTC (offset +00:00), "
+                    f"got offset {offset!r}."
+                )
 
 
 # ==============================================================================

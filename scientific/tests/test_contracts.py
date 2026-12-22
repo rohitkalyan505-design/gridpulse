@@ -4,7 +4,7 @@ Validates the structural integrity, invariants, and boundary conditions of
 shared scientific contracts.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import unittest
 
@@ -501,6 +501,247 @@ class TestPhase2Step5ThermalContracts(unittest.TestCase):
         self.assertIsNotNone(d["thermal_state"])
         self.assertEqual(d["thermal_state"]["thermal_model_standard"], "IEEE")
         self.assertEqual(d["thermal_state"]["aging_standard"], "IEEE")
+
+
+class TestStep31CoreContractHardening(unittest.TestCase):
+    """Regression tests for Stage 3 Step 3.1 (S-09 strict contracts + S-16 nullable issue timestamp)."""
+
+    def setUp(self):
+        self.utc = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.ist = datetime(2026, 12, 22, 11, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        self.naive = datetime(2026, 12, 22, 6, 0, 0)
+
+    def _valid_spec_kwargs(self, **overrides):
+        base = dict(
+            asset_id="TX-S31-01",
+            rated_power_kva=500.0,
+            primary_voltage_v=11000.0,
+            secondary_voltage_v=433.0,
+            rated_frequency_hz=50.0,
+            phases=3,
+            cooling_type=CoolingType.ONAN,
+            winding_material=WindingMaterial.COPPER,
+            insulation_class=InsulationClass.CLASS_A_105,
+        )
+        base.update(overrides)
+        return base
+
+    # --- Task A: Measurement ---
+    def test_s09_measurement_valid_numeric_and_zero_and_non_numeric(self):
+        for val in (230, 230.5, 0, 0.0, -12.5):
+            m = Measurement(
+                value=val,
+                unit="V",
+                evidence=EvidenceClassification.MEASURED,
+                quality=MeasurementQuality.GOOD,
+                timestamp=self.utc,
+            )
+            self.assertEqual(m.value, val)
+
+        # Generic non-numeric Measurement[str] remains supported
+        m_str = Measurement(
+            value="OK",
+            unit="status",
+            evidence=EvidenceClassification.MEASURED,
+            quality=MeasurementQuality.GOOD,
+            timestamp=self.utc,
+        )
+        self.assertEqual(m_str.value, "OK")
+
+    def test_s09_measurement_rejects_bool_and_non_finite(self):
+        for bad_val in (True, False, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                Measurement(
+                    value=bad_val,
+                    unit="V",
+                    evidence=EvidenceClassification.MEASURED,
+                    quality=MeasurementQuality.GOOD,
+                    timestamp=self.utc,
+                )
+
+    def test_s09_measurement_strict_utc_timestamp(self):
+        for bad_ts in (self.naive, self.ist, "2026-12-22T06:00:00Z"):
+            with self.assertRaises(ValueError):
+                Measurement(
+                    value=230.0,
+                    unit="V",
+                    evidence=EvidenceClassification.MEASURED,
+                    quality=MeasurementQuality.GOOD,
+                    timestamp=bad_ts,
+                )
+
+    def test_s09_create_missing_strict_utc_timestamp(self):
+        m_ok = Measurement.create_missing("V", self.utc, sensor_id="PT-1", reason="Absent")
+        self.assertIsNone(m_ok.value)
+        self.assertEqual(m_ok.quality, MeasurementQuality.MISSING)
+        self.assertEqual(m_ok.evidence, EvidenceClassification.UNKNOWN)
+        self.assertEqual(m_ok.timestamp, self.utc)
+        self.assertEqual(m_ok.metadata.get("missing_reason"), "Absent")
+
+        for bad_ts in (self.naive, self.ist, "2026-12-22T06:00:00Z"):
+            with self.assertRaises(ValueError):
+                Measurement.create_missing("V", bad_ts)
+
+    # --- Task B: TransformerAssetSpec & OperationalLimits ---
+    def test_s09_asset_spec_valid_and_optional_zero_losses(self):
+        spec_none = TransformerAssetSpec(**self._valid_spec_kwargs())
+        self.assertIsNone(spec_none.no_load_loss_kw)
+        self.assertIsNone(spec_none.full_load_loss_kw)
+
+        spec_zero = TransformerAssetSpec(**self._valid_spec_kwargs(no_load_loss_kw=0.0, full_load_loss_kw=0.0))
+        self.assertEqual(spec_zero.no_load_loss_kw, 0.0)
+        self.assertEqual(spec_zero.full_load_loss_kw, 0.0)
+
+        spec_pos = TransformerAssetSpec(
+            **self._valid_spec_kwargs(impedance_percent=4.5, no_load_loss_kw=1.2, full_load_loss_kw=6.8)
+        )
+        self.assertEqual(spec_pos.impedance_percent, 4.5)
+        self.assertEqual(spec_pos.no_load_loss_kw, 1.2)
+        self.assertEqual(spec_pos.full_load_loss_kw, 6.8)
+
+    def test_s09_asset_spec_rejects_invalid_numeric_fields(self):
+        bad_mandatory = (0.0, -5.0, float("nan"), float("inf"), float("-inf"), True, False)
+        for field_name in ("rated_power_kva", "primary_voltage_v", "secondary_voltage_v", "impedance_percent"):
+            for bad_val in bad_mandatory:
+                with self.assertRaises(ValueError, msg=f"{field_name}={bad_val!r}"):
+                    TransformerAssetSpec(**self._valid_spec_kwargs(**{field_name: bad_val}))
+
+        bad_losses = (-0.1, float("nan"), float("inf"), float("-inf"), True, False)
+        for field_name in ("no_load_loss_kw", "full_load_loss_kw"):
+            for bad_val in bad_losses:
+                with self.assertRaises(ValueError, msg=f"{field_name}={bad_val!r}"):
+                    TransformerAssetSpec(**self._valid_spec_kwargs(**{field_name: bad_val}))
+
+        for bad_phases in (True, False, 0, 2, 4):
+            with self.assertRaises(ValueError):
+                TransformerAssetSpec(**self._valid_spec_kwargs(phases=bad_phases))
+
+        for bad_freq in (True, False, float("nan"), float("inf"), 45.0):
+            with self.assertRaises(ValueError):
+                TransformerAssetSpec(**self._valid_spec_kwargs(rated_frequency_hz=bad_freq))
+
+    def test_s09_operational_limits_validation(self):
+        # Legitimate zeros allowed where meaningful
+        limits_zero = OperationalLimits(
+            max_continuous_loading_pu=0.0,
+            emergency_loading_pu=0.0,
+            max_top_oil_temp_c=0.0,
+            max_hot_spot_temp_c=10.0,
+            voltage_tolerance_lower_pu=0.0,
+            voltage_tolerance_upper_pu=0.0,
+            max_voltage_unbalance_percent=0.0,
+            max_current_unbalance_percent=0.0,
+        )
+        self.assertEqual(limits_zero.max_voltage_unbalance_percent, 0.0)
+
+        # Negative values rejected for non-negative fields
+        for field_name in (
+            "max_continuous_loading_pu",
+            "emergency_loading_pu",
+            "voltage_tolerance_lower_pu",
+            "voltage_tolerance_upper_pu",
+            "max_voltage_unbalance_percent",
+            "max_current_unbalance_percent",
+        ):
+            with self.assertRaises(ValueError, msg=f"{field_name}=-0.1"):
+                OperationalLimits(**{field_name: -0.1})
+
+        # Bool and non-finite rejected across all numeric fields
+        all_fields = (
+            "max_continuous_loading_pu",
+            "emergency_loading_pu",
+            "max_hot_spot_temp_c",
+            "max_top_oil_temp_c",
+            "voltage_tolerance_lower_pu",
+            "voltage_tolerance_upper_pu",
+            "max_voltage_unbalance_percent",
+            "max_current_unbalance_percent",
+        )
+        for field_name in all_fields:
+            for bad_val in (True, False, float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError, msg=f"{field_name}={bad_val!r}"):
+                    OperationalLimits(**{field_name: bad_val})
+
+        # Existing temperature ordering invariant preserved
+        with self.assertRaises(ValueError):
+            OperationalLimits(max_top_oil_temp_c=105.0, max_hot_spot_temp_c=105.0)
+
+    # --- Task C: ProvenanceMetadata ---
+    def test_s09_provenance_digest_and_timestamp(self):
+        for good_digest in ("a" * 64, "A" * 64, "0123456789abcdefABCDEF" * 2 + "0123456789abcdefabcd"):
+            prov = ProvenanceMetadata(
+                pipeline_version="0.2.0",
+                execution_timestamp=self.utc,
+                telemetry_digest=good_digest,
+                asset_id="TX-S31-01",
+            )
+            self.assertEqual(prov.telemetry_digest, good_digest)
+
+        bad_digests = ("", "a" * 63, "a" * 65, "z" * 64, "g" + "0" * 63, "a" * 64 + "\n", None)
+        for bad_digest in bad_digests:
+            with self.assertRaises(ValueError, msg=f"digest={bad_digest!r}"):
+                ProvenanceMetadata(
+                    pipeline_version="0.2.0",
+                    execution_timestamp=self.utc,
+                    telemetry_digest=bad_digest,
+                    asset_id="TX-S31-01",
+                )
+
+        for bad_ts in (self.naive, self.ist, "2026-12-22T06:00:00Z"):
+            with self.assertRaises(ValueError, msg=f"ts={bad_ts!r}"):
+                ProvenanceMetadata(
+                    pipeline_version="0.2.0",
+                    execution_timestamp=bad_ts,
+                    telemetry_digest="a" * 64,
+                    asset_id="TX-S31-01",
+                )
+
+    # --- Task D: ProcessingIssue.timestamp (S-16) ---
+    def test_s16_processing_issue_nullable_and_strict_utc(self):
+        iss_omitted = ProcessingIssue(stage="test", severity=IssueSeverity.WARNING, code="W_TEST", message="m")
+        self.assertIsNone(iss_omitted.timestamp)
+
+        iss_none = ProcessingIssue(
+            stage="test", severity=IssueSeverity.WARNING, code="W_TEST", message="m", timestamp=None
+        )
+        self.assertIsNone(iss_none.timestamp)
+
+        iss_utc = ProcessingIssue(
+            stage="test", severity=IssueSeverity.WARNING, code="W_TEST", message="m", timestamp=self.utc
+        )
+        self.assertEqual(iss_utc.timestamp, self.utc)
+
+        for bad_ts in (self.naive, self.ist, "2026-12-22T06:00:00Z"):
+            with self.assertRaises(ValueError, msg=f"ts={bad_ts!r}"):
+                ProcessingIssue(
+                    stage="test", severity=IssueSeverity.WARNING, code="W_TEST", message="m", timestamp=bad_ts
+                )
+
+    def test_s16_scientific_run_result_to_dict_handles_none_issue_timestamp(self):
+        iss_none = ProcessingIssue(
+            stage="test", severity=IssueSeverity.WARNING, code="W_NONE_TS", message="no timestamp"
+        )
+        iss_utc = ProcessingIssue(
+            stage="test", severity=IssueSeverity.INFO, code="I_UTC_TS", message="with utc", timestamp=self.utc
+        )
+        run = ScientificRunResult(
+            run_id="run-s16-001",
+            asset_id="TX-S31-01",
+            time_window_start=self.utc,
+            time_window_end=self.utc,
+            pipeline_version="0.2.0",
+            provenance=ProvenanceMetadata(
+                pipeline_version="0.2.0",
+                execution_timestamp=self.utc,
+                telemetry_digest="0" * 64,
+                asset_id="TX-S31-01",
+            ),
+            validation_summary=ValidationSummary(1, 1, 0, 0, 0, 0),
+            issues=[iss_none, iss_utc],
+        )
+        d = run.to_dict()
+        self.assertIsNone(d["issues"][0]["timestamp"])
+        self.assertEqual(d["issues"][1]["timestamp"], self.utc.isoformat())
 
 
 if __name__ == "__main__":

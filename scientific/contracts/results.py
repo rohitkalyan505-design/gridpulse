@@ -475,7 +475,7 @@ class ScientificRunResult:
                     "code": issue.code,
                     "message": issue.message,
                     "field_name": issue.field_name,
-                    "timestamp": issue.timestamp.isoformat(),
+                    "timestamp": issue.timestamp.isoformat() if issue.timestamp is not None else None,
                 }
                 for issue in self.issues
             ],

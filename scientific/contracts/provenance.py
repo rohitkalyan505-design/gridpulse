@@ -10,11 +10,14 @@ Defines:
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 import hashlib
+import re
 from typing import Any, Dict, List, Optional
 
 from scientific.contracts.standards import StandardReference
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 @dataclass(frozen=True)
@@ -69,12 +72,22 @@ class ProvenanceMetadata:
     def __post_init__(self) -> None:
         if not self.pipeline_version or not self.pipeline_version.strip():
             raise ValueError("pipeline_version must be non-empty.")
-        if not self.telemetry_digest or len(self.telemetry_digest) != 64:
+        if not isinstance(self.telemetry_digest, str) or not _SHA256_HEX_RE.fullmatch(self.telemetry_digest):
             raise ValueError("telemetry_digest must be a valid 64-character SHA-256 hex string.")
         if not self.asset_id or not self.asset_id.strip():
             raise ValueError("asset_id must be non-empty.")
+        if not isinstance(self.execution_timestamp, datetime):
+            raise ValueError(
+                f"execution_timestamp must be a datetime instance, got {type(self.execution_timestamp).__name__}."
+            )
         if self.execution_timestamp.tzinfo is None:
-            raise ValueError("execution_timestamp must be timezone-aware (strictly UTC).")
+            raise ValueError("execution_timestamp must be timezone-aware strictly UTC (offset +00:00).")
+        offset = self.execution_timestamp.tzinfo.utcoffset(self.execution_timestamp)
+        if offset is None or offset != timedelta(0):
+            raise ValueError(
+                f"execution_timestamp '{self.execution_timestamp}' must be strictly UTC (offset +00:00), "
+                f"got offset {offset!r}."
+            )
 
 
 def compute_telemetry_digest(raw_bytes: bytes) -> str:

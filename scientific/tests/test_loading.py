@@ -322,12 +322,16 @@ class TestLoadingMathematics(unittest.TestCase):
 
 
     def test_non_finite_apparent_power_rejected(self):
-        m_nan = make_apparent_power_measurement(float("nan"))
+        # Bypass Measurement.__post_init__ (which now rejects NaN/Inf under S-09)
+        # to verify defense-in-depth inside calculate_record_loading.
+        m_nan = make_apparent_power_measurement(0.0)
+        object.__setattr__(m_nan, "value", float("nan"))
         res, issues = calculate_record_loading(m_nan, self.asset)
         self.assertIsNone(res)
         self.assertEqual(issues[0].code, "ERR_NON_FINITE_INPUT")
 
-        m_inf = make_apparent_power_measurement(float("inf"))
+        m_inf = make_apparent_power_measurement(0.0)
+        object.__setattr__(m_inf, "value", float("inf"))
         res, issues = calculate_record_loading(m_inf, self.asset)
         self.assertIsNone(res)
         self.assertEqual(issues[0].code, "ERR_NON_FINITE_INPUT")
