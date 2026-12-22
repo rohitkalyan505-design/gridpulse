@@ -16,7 +16,7 @@ Provides:
 10. Validated asset-specific reference-life normalization (elimination of universal 180k denominator).
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 import uuid
@@ -32,6 +32,7 @@ from scientific.contracts.enums import (
 from scientific.contracts.issues import (
     ERR_ASSET_ID_MISMATCH,
     ERR_INVALID_LOADING_QUALITY,
+    ERR_MISSING_TIMESTAMP,
     ERR_UNESTABLISHED_INITIAL_THERMAL_STATE,
     ERR_UNSPECIFIED_AGING_STANDARD,
     ERR_UNSPECIFIED_THERMAL_MODEL_STANDARD,
@@ -43,7 +44,7 @@ from scientific.contracts.issues import (
     WARN_TELEMETRY_GAP,
     WARN_UNCONFIGURED_REFERENCE_LIFE,
 )
-from scientific.contracts.measurement import CANONICAL_UNITS, Measurement
+from scientific.contracts.measurement import CANONICAL_UNITS, Measurement, _validate_strict_utc_timestamp
 from scientific.contracts.results import (
     ThermalIntervalResult,
     ThermalStateResult,
@@ -109,6 +110,47 @@ def _modeled_output_evidence(ev: EvidenceClassification) -> EvidenceClassificati
     if ev in (EvidenceClassification.UNKNOWN, EvidenceClassification.INFERRED):
         return ev
     return EvidenceClassification.MODELED
+
+
+def _validate_thermal_timestamp(
+    raw_ts: Any,
+    context: str,
+) -> Tuple[Optional[datetime], Optional[str], Optional[str]]:
+    """
+    Validates an authoritative thermal timestamp strictly as UTC (offset == 0).
+    Never coerces naive/non-UTC timestamps and never synthesizes wall-clock time.
+
+    Returns:
+        (validated_utc_datetime, error_code, error_message)
+    """
+    if raw_ts is None:
+        return (
+            None,
+            ERR_MISSING_TIMESTAMP,
+            (
+                f"{context} timestamp is missing. Authoritative loading_ratio_pu.timestamp "
+                f"is required; wall-clock and fallback timestamps are prohibited."
+            ),
+        )
+    if isinstance(raw_ts, str):
+        return (
+            None,
+            "ERR_MALFORMED_TIMESTAMP",
+            f"{context} timestamp '{raw_ts}' is malformed or unsupported; expected a timezone-aware UTC datetime.",
+        )
+    if not isinstance(raw_ts, datetime):
+        return (
+            None,
+            "ERR_INVALID_TIMESTAMP_TYPE",
+            f"{context} timestamp has unsupported type '{type(raw_ts).__name__}'; expected a timezone-aware UTC datetime.",
+        )
+    try:
+        _validate_strict_utc_timestamp(raw_ts, f"{context} timestamp")
+    except ValueError as ex:
+        is_naive = raw_ts.tzinfo is None or raw_ts.tzinfo.utcoffset(raw_ts) is None
+        code = "ERR_TIMEZONE_NAIVE" if is_naive else "ERR_NON_UTC_TIMESTAMP"
+        return None, code, str(ex)
+    return raw_ts, None, None
 
 
 class ThermalCalculationEngine:
@@ -201,46 +243,51 @@ class ThermalCalculationEngine:
             return [], all_issues
 
         # ----------------------------------------------------------------------
-        # 2. Extract Aligned Series & Verify Monotonic Timestamps
+        # 2. Extract Authoritative Sample Timestamps & Verify Chronology
         # ----------------------------------------------------------------------
+        # Founder-approved strict timestamp policy (Stage 3.4.1 / S-12a, N-03, N-05):
+        # - ONLY loading_ratio_pu.timestamp is authoritative.
+        # - peak_loading_timestamp and calculation_provenance timestamps are NEVER used.
+        # - Zero wall-clock fallback and zero silent timezone coercion.
         n_samples = len(loading_records)
-        timestamps: List[datetime] = []
-        for i, lr in enumerate(loading_records):
-            # Extract timestamp from loading record with strict precedence:
-            # 1. lr.peak_loading_timestamp
-            # 2. lr.loading_ratio_pu.timestamp (if Measurement exists and has timestamp)
-            # 3. lr.calculation_provenance.get("timestamp")
-            # 4. Fallback: datetime.now(timezone.utc)
-            ts = lr.peak_loading_timestamp
-            if ts is None and lr.loading_ratio_pu is not None and lr.loading_ratio_pu.timestamp is not None:
-                ts = lr.loading_ratio_pu.timestamp
-            if ts is None:
-                prov_ts = lr.calculation_provenance.get("timestamp")
-                if prov_ts:
-                    if isinstance(prov_ts, str):
-                        ts = datetime.fromisoformat(prov_ts)
-                    elif isinstance(prov_ts, datetime):
-                        ts = prov_ts
-            if ts is None:
-                ts = datetime.now(timezone.utc)
-            elif ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            timestamps.append(ts)
-
-        # Check timestamp ordering and detect duplicate / out-of-order chronology
+        timestamps: List[Optional[datetime]] = []
+        timestamp_errors: List[Optional[Tuple[str, str]]] = []
         has_chronology_error = False
-        for i in range(n_samples - 1):
-            if timestamps[i + 1] <= timestamps[i]:
+
+        for i, lr in enumerate(loading_records):
+            raw_ts = (
+                lr.loading_ratio_pu.timestamp
+                if (lr is not None and lr.loading_ratio_pu is not None)
+                else None
+            )
+            valid_ts, ts_code, ts_msg = _validate_thermal_timestamp(
+                raw_ts, f"Sample {i} loading_ratio_pu"
+            )
+            timestamps.append(valid_ts)
+            if ts_msg is not None:
+                timestamp_errors.append((ts_code or ERR_MISSING_TIMESTAMP, ts_msg))
                 has_chronology_error = True
-                if timestamps[i + 1] == timestamps[i]:
+            else:
+                timestamp_errors.append(None)
+
+        # Check timestamp ordering across consecutive valid timestamps
+        for i in range(n_samples - 1):
+            t_cur = timestamps[i]
+            t_nxt = timestamps[i + 1]
+            if t_cur is None or t_nxt is None:
+                has_chronology_error = True
+                continue
+            if t_nxt <= t_cur:
+                has_chronology_error = True
+                if t_nxt == t_cur:
                     msg = (
                         f"Duplicate timestamp encountered at index {i} and {i+1} "
-                        f"({timestamps[i].isoformat()}). Forward interval duration is zero."
+                        f"({t_cur.isoformat()}). Forward interval duration is zero."
                     )
                 else:
                     msg = (
-                        f"Out-of-order timestamp at index {i+1} ({timestamps[i+1].isoformat()}) "
-                        f"precedes earlier timestamp at index {i} ({timestamps[i].isoformat()}). "
+                        f"Out-of-order timestamp at index {i+1} ({t_nxt.isoformat()}) "
+                        f"precedes earlier timestamp at index {i} ({t_cur.isoformat()}). "
                         f"Chronological sequence violated."
                     )
                 all_issues.append(
@@ -284,7 +331,89 @@ class ThermalCalculationEngine:
         for k in range(n_samples):
             step_issues: List[ProcessingIssue] = []
             ts_k = timestamps[k]
+            ts_err = timestamp_errors[k]
             lr_k = loading_records[k]
+
+            # Quarantine sample immediately if authoritative timestamp is missing/invalid.
+            if ts_k is None:
+                err_code, err_msg = ts_err if ts_err is not None else (
+                    ERR_MISSING_TIMESTAMP,
+                    f"Sample {k} lacks a valid authoritative UTC loading timestamp.",
+                )
+                ts_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=err_code,
+                    message=err_msg,
+                    field_name="timestamp",
+                    timestamp=None,
+                )
+                step_issues.append(ts_issue)
+                all_issues.append(ts_issue)
+
+                load_meas = lr_k.loading_ratio_pu if lr_k is not None else None
+                if load_meas is None or load_meas.value is None:
+                    miss_load_issue = ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code="ERR_INSUFFICIENT_TELEMETRY",
+                        message=(
+                            f"Loading ratio is missing for sample {k}. "
+                            f"Zero loading is NEVER assumed; thermal propagation is halted."
+                        ),
+                        field_name="loading_ratio_pu",
+                        timestamp=None,
+                    )
+                    step_issues.append(miss_load_issue)
+                    all_issues.append(miss_load_issue)
+
+                # Sever continuous thermal state across invalid timestamp sample.
+                delta_oil_prev = None
+                delta_hs_prev = None
+                prev_step_oil_quality = MeasurementQuality.GOOD
+                prev_step_hs_quality = MeasurementQuality.GOOD
+                prev_step_oil_evidence = EvidenceClassification.MODELED
+                prev_step_hs_evidence = EvidenceClassification.MODELED
+                prev_step_severed = True
+                has_incomplete_interval = True
+                has_chronology_error = True
+
+                q_provenance: Dict[str, Any] = {
+                    "engine_version": self.engine_version,
+                    "asset_id": input_data.asset_id,
+                    "status": "QUARANTINED_INVALID_TIMESTAMP",
+                    "thermal_model_standard": (
+                        model_standard.value if hasattr(model_standard, "value") else str(model_standard)
+                        if model_standard else None
+                    ),
+                    "aging_standard": (
+                        aging_standard.value if hasattr(aging_standard, "value") else str(aging_standard)
+                        if aging_standard else None
+                    ),
+                    "insulation_system": (
+                        input_data.insulation_system.value
+                        if hasattr(input_data.insulation_system, "value")
+                        else str(input_data.insulation_system)
+                    ),
+                    "loading_ratio_pu": None,
+                    "continuity_tolerance_seconds": input_data.continuity_tolerance_seconds,
+                }
+                step_results.append(
+                    ThermalStateResult(
+                        is_computed=False,
+                        forward_interval_result=None,
+                        timestamp=None,
+                        asset_id=input_data.asset_id,
+                        thermal_model_standard=model_standard if isinstance(model_standard, ThermalModelStandard) else None,
+                        aging_standard=aging_standard if isinstance(aging_standard, AgingStandardPreference) else None,
+                        insulation_system=input_data.insulation_system,
+                        is_continuity_break=True,
+                        is_thermal_quarantined=True,
+                        issues=step_issues,
+                        calculation_provenance=q_provenance,
+                    )
+                )
+                continue
 
             # Ingest ambient (reject bool, NaN, Inf)
             raw_amb = amb_series[k] if k < len(amb_series) else None
@@ -375,53 +504,60 @@ class ThermalCalculationEngine:
 
             # Forward interval geometry
             if k < n_samples - 1:
-                is_chronology_break = (timestamps[k + 1] <= ts_k)
-                if is_chronology_break:
+                ts_next = timestamps[k + 1]
+                if ts_next is None:
+                    is_chronology_break = True
                     dt_k_hours = 0.0
                     is_gap = False
-                    if timestamps[k + 1] == ts_k:
-                        step_issues.append(
-                            ProcessingIssue(
-                                stage=STAGE_NAME,
-                                severity=IssueSeverity.WARNING,
-                                code=WARN_NON_MONOTONIC_TIMESTAMPS,
-                                message=(
-                                    f"Duplicate timestamp between index {k} and {k+1} "
-                                    f"({ts_k.isoformat()}). Interval cannot be integrated."
-                                ),
-                                field_name="timestamp",
-                            )
-                        )
-                    else:
-                        step_issues.append(
-                            ProcessingIssue(
-                                stage=STAGE_NAME,
-                                severity=IssueSeverity.WARNING,
-                                code=WARN_NON_MONOTONIC_TIMESTAMPS,
-                                message=(
-                                    f"Out-of-order timestamp at index {k+1} ({timestamps[k+1].isoformat()}) "
-                                    f"precedes index {k} ({ts_k.isoformat()}). Interval cannot be integrated."
-                                ),
-                                field_name="timestamp",
-                            )
-                        )
+                    has_incomplete_interval = True
                 else:
-                    dt_k_hours = (timestamps[k + 1] - ts_k).total_seconds() / 3600.0
-                    is_gap = dt_k_hours > tolerance_hours
-                    if is_gap:
-                        gap_issue = ProcessingIssue(
-                            stage=STAGE_NAME,
-                            severity=IssueSeverity.WARNING,
-                            code=WARN_TELEMETRY_GAP,
-                            message=(
-                                f"Telemetry interval between {ts_k.isoformat()} and {timestamps[k+1].isoformat()} "
-                                f"({dt_k_hours:.3f} h) exceeded tolerance ({tolerance_hours:.3f} h). "
-                                f"Severing continuous thermal state."
-                            ),
-                            field_name="timestamp",
-                        )
-                        step_issues.append(gap_issue)
-                        all_issues.append(gap_issue)
+                    is_chronology_break = (ts_next <= ts_k)
+                    if is_chronology_break:
+                        dt_k_hours = 0.0
+                        is_gap = False
+                        if ts_next == ts_k:
+                            step_issues.append(
+                                ProcessingIssue(
+                                    stage=STAGE_NAME,
+                                    severity=IssueSeverity.WARNING,
+                                    code=WARN_NON_MONOTONIC_TIMESTAMPS,
+                                    message=(
+                                        f"Duplicate timestamp between index {k} and {k+1} "
+                                        f"({ts_k.isoformat()}). Interval cannot be integrated."
+                                    ),
+                                    field_name="timestamp",
+                                )
+                            )
+                        else:
+                            step_issues.append(
+                                ProcessingIssue(
+                                    stage=STAGE_NAME,
+                                    severity=IssueSeverity.WARNING,
+                                    code=WARN_NON_MONOTONIC_TIMESTAMPS,
+                                    message=(
+                                        f"Out-of-order timestamp at index {k+1} ({ts_next.isoformat()}) "
+                                        f"precedes index {k} ({ts_k.isoformat()}). Interval cannot be integrated."
+                                    ),
+                                    field_name="timestamp",
+                                )
+                            )
+                    else:
+                        dt_k_hours = (ts_next - ts_k).total_seconds() / 3600.0
+                        is_gap = dt_k_hours > tolerance_hours
+                        if is_gap:
+                            gap_issue = ProcessingIssue(
+                                stage=STAGE_NAME,
+                                severity=IssueSeverity.WARNING,
+                                code=WARN_TELEMETRY_GAP,
+                                message=(
+                                    f"Telemetry interval between {ts_k.isoformat()} and {ts_next.isoformat()} "
+                                    f"({dt_k_hours:.3f} h) exceeded tolerance ({tolerance_hours:.3f} h). "
+                                    f"Severing continuous thermal state."
+                                ),
+                                field_name="timestamp",
+                            )
+                            step_issues.append(gap_issue)
+                            all_issues.append(gap_issue)
             else:
                 dt_k_hours = 0.0
                 is_gap = False
@@ -453,30 +589,31 @@ class ThermalCalculationEngine:
                             prior_reject_reason = (
                                 f"prior state asset_id '{prior.asset_id}' does not match '{input_data.asset_id}'"
                             )
-                        elif (
-                            prior.timestamp is None
-                            or prior.timestamp.tzinfo is None
-                            or prior.timestamp.tzinfo.utcoffset(prior.timestamp) is None
-                        ):
-                            prior_valid = False
-                            prior_reject_reason = "prior state timestamp is missing or timezone-naive"
                         else:
-                            elapsed_hours = (ts_k - prior.timestamp).total_seconds() / 3600.0
-                            # Boundary policy: elapsed_hours == 0.0 (simultaneous boundary handoff) is accepted;
-                            # strictly future-dated priors (elapsed_hours < 0.0) are always rejected.
-                            if elapsed_hours < 0.0:
+                            valid_prior_ts, prior_ts_code, prior_ts_msg = _validate_thermal_timestamp(
+                                prior.timestamp, "initial_prior_thermal_state"
+                            )
+                            if prior_ts_msg is not None or valid_prior_ts is None:
                                 prior_valid = False
-                                prior_reject_code = WARN_NON_MONOTONIC_TIMESTAMPS
-                                prior_reject_reason = (
-                                    f"prior state timestamp {prior.timestamp.isoformat()} is in the future "
-                                    f"relative to t0 {ts_k.isoformat()} (elapsed={elapsed_hours:.3f} h < 0)"
-                                )
-                            elif elapsed_hours > tolerance_hours:
-                                prior_valid = False
-                                prior_reject_reason = (
-                                    f"prior state timestamp {prior.timestamp.isoformat()} exceeds continuity "
-                                    f"tolerance ({elapsed_hours:.3f} h > {tolerance_hours:.3f} h)"
-                                )
+                                prior_reject_code = prior_ts_code or ERR_UNESTABLISHED_INITIAL_THERMAL_STATE
+                                prior_reject_reason = prior_ts_msg or "prior state timestamp is invalid"
+                            else:
+                                elapsed_hours = (ts_k - valid_prior_ts).total_seconds() / 3600.0
+                                # Boundary policy: elapsed_hours == 0.0 (simultaneous boundary handoff) is accepted;
+                                # strictly future-dated priors (elapsed_hours < 0.0) are always rejected.
+                                if elapsed_hours < 0.0:
+                                    prior_valid = False
+                                    prior_reject_code = WARN_NON_MONOTONIC_TIMESTAMPS
+                                    prior_reject_reason = (
+                                        f"prior state timestamp {valid_prior_ts.isoformat()} is in the future "
+                                        f"relative to t0 {ts_k.isoformat()} (elapsed={elapsed_hours:.3f} h < 0)"
+                                    )
+                                elif elapsed_hours > tolerance_hours:
+                                    prior_valid = False
+                                    prior_reject_reason = (
+                                        f"prior state timestamp {valid_prior_ts.isoformat()} exceeds continuity "
+                                        f"tolerance ({elapsed_hours:.3f} h > {tolerance_hours:.3f} h)"
+                                    )
 
                         # Validate optional absolute temperature fields on prior for non-finite / unusable values
                         if prior_valid:
@@ -786,7 +923,11 @@ class ThermalCalculationEngine:
             # 3.4 Forward-Interval Loss-of-Life Contribution
             # ------------------------------------------------------------------
             interval_lol_meas: Optional[Measurement[float]] = None
-            ts_end = timestamps[k + 1] if k < n_samples - 1 else ts_k
+            ts_end = (
+                timestamps[k + 1]
+                if (k < n_samples - 1 and timestamps[k + 1] is not None)
+                else ts_k
+            )
             step_continuity_break = (is_gap or is_chronology_break or not loading_valid)
 
             if k < n_samples - 1:

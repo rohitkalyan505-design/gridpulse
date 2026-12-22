@@ -857,7 +857,11 @@ class TestStage2ThermalHardening(unittest.TestCase):
     def test_s01_missing_loading_after_valid_observation_halts_propagation(self):
         lrs = [
             make_loading_record(1.0, self.t0),
-            TransformerLoadingResult(is_computed=True, loading_ratio_pu=None, peak_loading_timestamp=self.t1),
+            TransformerLoadingResult(
+                is_computed=True,
+                loading_ratio_pu=Measurement.create_missing("pu", self.t1),
+                peak_loading_timestamp=self.t1,
+            ),
             make_loading_record(1.0, self.t2),
         ]
         inp = ThermalAnalysisInput(
@@ -903,7 +907,11 @@ class TestStage2ThermalHardening(unittest.TestCase):
 
     def test_s01_recovery_after_missing_loading_when_sensors_resume(self):
         lrs = [
-            TransformerLoadingResult(is_computed=True, loading_ratio_pu=None, peak_loading_timestamp=self.t0),
+            TransformerLoadingResult(
+                is_computed=True,
+                loading_ratio_pu=Measurement.create_missing("pu", self.t0),
+                peak_loading_timestamp=self.t0,
+            ),
             make_loading_record(1.0, self.t1),
             make_loading_record(1.0, self.t2),
         ]
@@ -1165,7 +1173,11 @@ class TestStage2TargetedThermalFixes(unittest.TestCase):
         self.assertEqual(res[0].loss_of_life_percent.evidence, EvidenceClassification.INFERRED)
 
     def test_s01_single_sample_missing_loading_with_hs_sensor_incomplete(self):
-        lr_miss = TransformerLoadingResult(is_computed=False, loading_ratio_pu=None, peak_loading_timestamp=self.t0)
+        lr_miss = TransformerLoadingResult(
+            is_computed=False,
+            loading_ratio_pu=Measurement.create_missing("pu", self.t0),
+            peak_loading_timestamp=self.t0,
+        )
         res, issues = self._run_with_prior(
             None,
             loading=[lr_miss],
@@ -1195,13 +1207,218 @@ class TestStage2TargetedThermalFixes(unittest.TestCase):
         self.assertFalse(any(i.code == "ERR_INSUFFICIENT_TELEMETRY" for i in issues))
 
     def test_s01_single_sample_missing_loading_no_sensor_quarantined(self):
-        lr_miss = TransformerLoadingResult(is_computed=False, loading_ratio_pu=None, peak_loading_timestamp=self.t0)
+        lr_miss = TransformerLoadingResult(
+            is_computed=False,
+            loading_ratio_pu=Measurement.create_missing("pu", self.t0),
+            peak_loading_timestamp=self.t0,
+        )
         res, issues = self._run_with_prior(None, loading=[lr_miss], amb_series=[30.0])
         self.assertTrue(res[0].is_thermal_quarantined)
         self.assertFalse(res[0].is_integration_complete)
         self.assertIsNone(res[0].hot_spot_temp_c)
         self.assertIsNone(res[0].forward_interval_result.equivalent_aging_hours)
         self.assertTrue(any(i.code == "ERR_INSUFFICIENT_TELEMETRY" for i in issues))
+
+
+class TestStage341ThermalTimestampDeterminism(unittest.TestCase):
+    """Regression tests for Stage 3.4.1 (S-12a, N-03, N-05 strict thermal timestamp determinism)."""
+
+    def setUp(self):
+        self.engine = ThermalCalculationEngine()
+        self.t0 = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(hours=1)
+        self.t2 = self.t1 + timedelta(hours=1)
+        self.naive = datetime(2026, 12, 22, 6, 0, 0)
+        self.ist = datetime(2026, 12, 22, 11, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+
+    def _run(self, loading, *, amb=None, oil=None, hs=None, prior=None, tol=7200.0):
+        inp = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=loading,
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=amb,
+            measured_top_oil_series=oil,
+            measured_hot_spot_series=hs,
+            initial_prior_thermal_state=prior,
+            continuity_tolerance_seconds=tol,
+        )
+        return self.engine.analyze_batch(inp)
+
+    def _bypass_ts_loading(self, bad_ts, val=1.0):
+        meas = Measurement(val, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t0)
+        object.__setattr__(meas, "timestamp", bad_ts)
+        return TransformerLoadingResult(is_computed=True, loading_ratio_pu=meas, peak_loading_timestamp=self.t0)
+
+    def test_01_valid_authoritative_loading_timestamp(self):
+        res, issues = self._run(
+            [make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)],
+            amb=[30.0, 30.0],
+            oil=[85.0, None],
+            hs=[110.0, None],
+        )
+        self.assertEqual(res[0].timestamp, self.t0)
+        self.assertEqual(res[1].timestamp, self.t1)
+        self.assertTrue(res[0].is_integration_complete)
+        self.assertAlmostEqual(res[0].forward_interval_result.duration_hours, 1.0)
+        self.assertAlmostEqual(res[0].cumulative_aging_hours.value, 1.0)
+        self.assertFalse(any(i.severity == IssueSeverity.CRITICAL for i in issues))
+
+    def test_02_loading_timestamp_wins_over_different_peak_loading_timestamp(self):
+        other_peak = self.t0 - timedelta(minutes=30)
+        lr0 = TransformerLoadingResult(
+            is_computed=True,
+            loading_ratio_pu=Measurement(1.0, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t0),
+            peak_loading_timestamp=other_peak,
+        )
+        lr1 = TransformerLoadingResult(
+            is_computed=True,
+            loading_ratio_pu=Measurement(1.0, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t1),
+            peak_loading_timestamp=self.t0,
+        )
+        res, _ = self._run([lr0, lr1], amb=[30.0, 30.0], oil=[85.0, None], hs=[110.0, None])
+        self.assertEqual(res[0].timestamp, self.t0)
+        self.assertEqual(res[1].timestamp, self.t1)
+        self.assertAlmostEqual(res[0].forward_interval_result.duration_hours, 1.0)
+        self.assertTrue(res[0].is_integration_complete)
+
+    def test_03_missing_loading_timestamp_quarantined_despite_valid_peak_timestamp(self):
+        lr = TransformerLoadingResult(is_computed=False, loading_ratio_pu=None, peak_loading_timestamp=self.t0)
+        res, issues = self._run([lr], amb=[30.0], oil=[85.0], hs=[110.0])
+        self.assertIsNone(res[0].timestamp)
+        self.assertIsNone(res[0].forward_interval_result)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertFalse(res[0].is_computed)
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertTrue(res[0].is_continuity_break)
+        self.assertFalse(res[0].is_integration_complete)
+        self.assertIsNone(res[0].cumulative_aging_hours)
+        codes = {i.code for i in issues}
+        self.assertIn("ERR_MISSING_TIMESTAMP", codes)
+        self.assertIn("ERR_INSUFFICIENT_TELEMETRY", codes)
+
+    def test_04_missing_loading_timestamp_quarantined_despite_provenance_timestamps(self):
+        lr = TransformerLoadingResult(
+            is_computed=False,
+            loading_ratio_pu=None,
+            peak_loading_timestamp=None,
+            calculation_provenance={
+                "calculation_timestamp": self.t0.isoformat(),
+                "timestamp": self.t0.isoformat(),
+            },
+        )
+        res, issues = self._run([lr], amb=[30.0], hs=[110.0])
+        self.assertIsNone(res[0].timestamp)
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertFalse(res[0].is_integration_complete)
+        self.assertTrue(any(i.code == "ERR_MISSING_TIMESTAMP" and i.timestamp is None for i in issues))
+
+    def test_05_06_07_08_invalid_sample_timestamps_quarantined_without_exception(self):
+        cases = (
+            (self.naive, "ERR_TIMEZONE_NAIVE"),
+            (self.ist, "ERR_NON_UTC_TIMESTAMP"),
+            ("NOT_A_DATE", "ERR_MALFORMED_TIMESTAMP"),
+            (self.t0.isoformat(), "ERR_MALFORMED_TIMESTAMP"),
+            (12345, "ERR_INVALID_TIMESTAMP_TYPE"),
+            (True, "ERR_INVALID_TIMESTAMP_TYPE"),
+        )
+        for bad_ts, expected_code in cases:
+            lr_bad = self._bypass_ts_loading(bad_ts)
+            res, issues = self._run([lr_bad], amb=[30.0], oil=[85.0], hs=[110.0])
+            self.assertIsNone(res[0].timestamp, msg=f"bad_ts={bad_ts!r}")
+            self.assertIsNone(res[0].forward_interval_result, msg=f"bad_ts={bad_ts!r}")
+            self.assertTrue(res[0].is_thermal_quarantined, msg=f"bad_ts={bad_ts!r}")
+            self.assertFalse(res[0].is_integration_complete, msg=f"bad_ts={bad_ts!r}")
+            self.assertIsNone(res[0].cumulative_aging_hours, msg=f"bad_ts={bad_ts!r}")
+            self.assertTrue(
+                any(i.code == expected_code and i.timestamp is None for i in issues),
+                msg=f"bad_ts={bad_ts!r}, got {[i.code for i in issues]}",
+            )
+
+    def test_09_prior_state_non_utc_and_invalid_timestamp_rejected(self):
+        for bad_ts, expected_code in (
+            (self.naive, "ERR_TIMEZONE_NAIVE"),
+            (self.ist, "ERR_NON_UTC_TIMESTAMP"),
+            ("NOT_A_DATE", "ERR_MALFORMED_TIMESTAMP"),
+            (999, "ERR_INVALID_TIMESTAMP_TYPE"),
+        ):
+            prior = ThermalStateResult(
+                is_computed=True,
+                timestamp=bad_ts,
+                asset_id="TX-01",
+                top_oil_rise_k=Measurement(55.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0),
+                hot_spot_rise_k=Measurement(25.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0),
+            )
+            res, issues = self._run([make_loading_record(1.0, self.t0)], amb=[30.0], prior=prior)
+            self.assertTrue(res[0].is_thermal_quarantined, msg=f"prior bad_ts={bad_ts!r}")
+            self.assertIsNone(res[0].hot_spot_temp_c, msg=f"prior bad_ts={bad_ts!r}")
+            self.assertTrue(
+                any(i.code == expected_code and i.field_name == "initial_prior_thermal_state" for i in issues),
+                msg=f"prior bad_ts={bad_ts!r}, got {[(i.code, i.field_name) for i in issues]}",
+            )
+
+    def test_10_no_wall_clock_fallback_in_repeated_runs(self):
+        lr_empty = TransformerLoadingResult(is_computed=False, loading_ratio_pu=None, peak_loading_timestamp=None)
+        res1, iss1 = self._run([lr_empty], amb=[30.0])
+        res2, iss2 = self._run([lr_empty], amb=[30.0])
+        self.assertIsNone(res1[0].timestamp)
+        self.assertIsNone(res2[0].timestamp)
+        self.assertTrue(all(i.timestamp is None for i in iss1))
+        self.assertTrue(all(i.timestamp is None for i in iss2))
+
+    def test_11_invalid_sample_followed_by_valid_keeps_integration_incomplete(self):
+        # [valid t0, invalid middle, valid t1, valid t2]
+        lrs = [
+            make_loading_record(1.0, self.t0),
+            self._bypass_ts_loading(self.ist),
+            make_loading_record(1.0, self.t1),
+            make_loading_record(1.0, self.t2),
+        ]
+        res, issues = self._run(
+            lrs,
+            amb=[30.0, 30.0, 30.0, 30.0],
+            oil=[85.0, None, 85.0, None],
+            hs=[110.0, None, 110.0, None],
+        )
+        # Step 0 cannot integrate across invalid step 1
+        self.assertTrue(res[0].is_continuity_break)
+        self.assertIsNone(res[0].forward_interval_result.equivalent_aging_hours)
+        self.assertEqual(res[0].forward_interval_result.duration_hours, 0.0)
+        # Step 1 quarantined
+        self.assertIsNone(res[1].timestamp)
+        self.assertTrue(res[1].is_thermal_quarantined)
+        self.assertIsNone(res[1].forward_interval_result)
+        # Later valid samples still execute independently using direct sensors
+        self.assertEqual(res[2].timestamp, self.t1)
+        self.assertEqual(res[2].hot_spot_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertEqual(res[3].timestamp, self.t2)
+        self.assertEqual(res[3].hot_spot_temp_c.evidence, EvidenceClassification.MODELED)
+        # Cumulative integration MUST remain incomplete across the whole batch
+        for step in res:
+            self.assertFalse(step.is_integration_complete)
+            self.assertIsNone(step.cumulative_aging_hours)
+        self.assertTrue(any(i.code == "ERR_NON_UTC_TIMESTAMP" for i in issues))
+        self.assertTrue(any(i.code == WARN_INCOMPLETE_INTEGRATION_WINDOW for i in issues))
+
+    def test_12_valid_sample_after_invalid_without_sensors_remains_quarantined(self):
+        # Ensures prior state from step 0 is completely severed across invalid step 1
+        lrs = [
+            make_loading_record(1.0, self.t0),
+            TransformerLoadingResult(is_computed=False, loading_ratio_pu=None, peak_loading_timestamp=self.t1),
+            make_loading_record(1.0, self.t2),
+        ]
+        res, _ = self._run(
+            lrs,
+            amb=[30.0, 30.0, 30.0],
+            oil=[85.0, None, None],
+            hs=[110.0, None, None],
+        )
+        self.assertTrue(res[1].is_thermal_quarantined)
+        self.assertTrue(res[2].is_thermal_quarantined)
+        self.assertIsNone(res[2].hot_spot_temp_c)
+        self.assertFalse(res[2].is_integration_complete)
 
 
 if __name__ == "__main__":
