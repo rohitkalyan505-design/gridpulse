@@ -11,14 +11,17 @@ Guarantees:
 """
 
 from datetime import datetime
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from scientific.contracts.asset import TransformerAssetSpec
-from scientific.contracts.enums import EvidenceClassification, IssueSeverity
+from scientific.contracts.enums import EvidenceClassification, IssueSeverity, MeasurementQuality
 from scientific.contracts.issues import ProcessingIssue
-from scientific.contracts.measurement import Measurement
+from scientific.contracts.measurement import CANONICAL_UNITS, Measurement
 from scientific.contracts.results import ElectricalFeaturesResult, TransformerLoadingResult
 from scientific.features.calculations import (
+    _UNUSABLE_QUALITIES,
+    _is_finite_number,
     calculate_apparent_power,
     calculate_power_factor,
     calculate_three_phase_average_current,
@@ -30,6 +33,155 @@ from scientific.features.loading import (
     calculate_record_loading,
 )
 from scientific.validation.contracts import ValidatedTelemetryBatch, ValidatedTelemetryRecord
+
+# Derived directly from the single CANONICAL_UNITS registry (zero competing unit table).
+_APPARENT_POWER_UNITS = frozenset(
+    symbol.lower()
+    for symbol, meta in CANONICAL_UNITS.items()
+    if meta.dimension == "apparent_power"
+)
+
+
+def _is_valid_unit_for_dimension(unit: Optional[str], expected_dimension: Optional[str]) -> bool:
+    if expected_dimension is None:
+        return True
+    if not unit or not isinstance(unit, str):
+        return False
+    clean = unit.strip().lower()
+    if expected_dimension == "apparent_power":
+        return clean in _APPARENT_POWER_UNITS
+    return any(
+        symbol.lower() == clean and meta.dimension == expected_dimension
+        for symbol, meta in CANONICAL_UNITS.items()
+    )
+
+
+def _is_usable_measurement(
+    meas: Optional[Measurement[float]],
+    *,
+    require_non_negative: bool = False,
+    expected_dimension: Optional[str] = None,
+) -> bool:
+    """
+    Explicitly evaluates presence, numeric validity, quality, evidence, optional
+    non-negativity, and optional physical unit dimension (via CANONICAL_UNITS).
+    Zero (0.0) is treated as a valid measurement, never falsy.
+    """
+    if meas is None or meas.value is None:
+        return False
+    if not _is_finite_number(meas.value):
+        return False
+    if meas.quality in _UNUSABLE_QUALITIES or meas.evidence == EvidenceClassification.UNKNOWN:
+        return False
+    if not _is_valid_unit_for_dimension(meas.unit, expected_dimension):
+        return False
+    if require_non_negative and meas.value < 0.0:
+        return False
+    return True
+
+
+def _resolve_primary_measurement(
+    measured: Optional[Measurement[float]],
+    calculated: Optional[Measurement[float]],
+    field_name: str,
+    timestamp: datetime,
+    issues: List[ProcessingIssue],
+    *,
+    require_non_negative: bool = False,
+    expected_dimension: Optional[str] = None,
+) -> Optional[Measurement[float]]:
+    """
+    Founder-approved measured-versus-calculated primary selection policy (S-11.4 / S-11.5):
+    - Case A: Usable measured -> primary is measured (preserves MEASURED evidence & quality).
+    - Case B: Present but defective/unusable measured + usable calculated ->
+              primary is calculated (preserves CALCULATED/propagated evidence) and emits
+              explicit diagnostic warning(s) without hiding the defective measured value.
+    - Case C: Defective/unusable measured + unavailable/unusable calculated -> returns None.
+    - Case D: Absent (or MISSING) measured + usable calculated -> primary is calculated
+              without reporting a defective meter.
+    - Case E: Both usable -> primary is measured; both values remain preserved in their
+              coexistence fields without inventing a universal electrical tolerance.
+    """
+    calc_usable = _is_usable_measurement(
+        calculated, require_non_negative=require_non_negative, expected_dimension=expected_dimension
+    )
+    meas_is_absent_or_missing = measured is None or measured.quality == MeasurementQuality.MISSING
+
+    if meas_is_absent_or_missing:
+        return calculated if calc_usable else None
+
+    if _is_usable_measurement(
+        measured, require_non_negative=require_non_negative, expected_dimension=expected_dimension
+    ):
+        # Case A / Case E: measured is usable and remains primary.
+        return measured
+
+    # Measured is present but defective/unusable: diagnose explicitly.
+    if expected_dimension is not None and not _is_valid_unit_for_dimension(measured.unit, expected_dimension):
+        reason = f"incompatible unit '{measured.unit}' for {expected_dimension}"
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_INCOMPATIBLE_UNITS",
+                message=(
+                    f"Measured {field_name} has incompatible unit '{measured.unit}' "
+                    f"for dimension '{expected_dimension}'."
+                ),
+                field_name=field_name,
+                timestamp=timestamp,
+            )
+        )
+    elif require_non_negative and _is_finite_number(measured.value) and measured.value < 0.0:
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_PHYSICAL_DOMAIN_VIOLATION",
+                message=(
+                    f"Measured {field_name} magnitude cannot be negative "
+                    f"(got {measured.value} {measured.unit}). Silent conversion to abs() is prohibited."
+                ),
+                field_name=field_name,
+                timestamp=timestamp,
+            )
+        )
+        reason = f"negative measured magnitude ({measured.value} {measured.unit})"
+    else:
+        reason = f"quality={measured.quality.value}, evidence={measured.evidence.value}"
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.WARNING,
+                code="WARN_UNUSABLE_MEASURED_VALUE",
+                message=(
+                    f"Measured {field_name} is unusable ({reason}) and is preserved in its "
+                    f"dedicated measured field for diagnostics."
+                ),
+                field_name=field_name,
+                timestamp=timestamp,
+            )
+        )
+
+    if calc_usable:
+        # Case B: fall back explicitly to valid calculated alternative.
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.WARNING,
+                code="WARN_CALCULATED_FALLBACK_USED",
+                message=(
+                    f"Using calculated {field_name} (evidence={calculated.evidence.value}) as primary "
+                    f"because measured {field_name} is unusable ({reason})."
+                ),
+                field_name=field_name,
+                timestamp=timestamp,
+            )
+        )
+        return calculated
+
+    # Case C: neither measured nor calculated is usable.
+    return None
 
 
 
@@ -78,7 +230,7 @@ class ElectricalCalculationEngine:
             # If power factor was directly provided in telemetry, preserve as measured
             measured_pf = record.power_factor
 
-        # 3. Calculate apparent power: S = sqrt(P² + Q²)
+        # 3. Calculate apparent power: S = hypot(P, Q)
         calculated_s: Optional[Measurement[float]] = None
         s_calc, s_issues = calculate_apparent_power(p, q, eff_asset_id, timestamp)
         issues.extend(s_issues)
@@ -86,8 +238,17 @@ class ElectricalCalculationEngine:
             calculated_s = s_calc
             provenance_dict["apparent_power_from_p_q"] = s_calc.metadata
 
-        # 4. Resolve effective S for PF calculation (prefer calculated or measured)
-        effective_s_for_pf = calculated_s or measured_s
+        # 4. Resolve effective S for PF calculation (M-01 founder decision):
+        #    Prefer usable, non-negative, unit-valid measured S; fall back to usable calculated S.
+        meas_s_usable = _is_usable_measurement(
+            measured_s, require_non_negative=True, expected_dimension="apparent_power"
+        )
+        calc_s_usable = _is_usable_measurement(
+            calculated_s, require_non_negative=True, expected_dimension="apparent_power"
+        )
+        effective_s_for_pf: Optional[Measurement[float]] = (
+            measured_s if meas_s_usable else (calculated_s if calc_s_usable else None)
+        )
 
         # 5. Calculate power factor: PF = P / S
         calculated_pf: Optional[Measurement[float]] = None
@@ -113,11 +274,24 @@ class ElectricalCalculationEngine:
             i_avg = i_calc
             provenance_dict["average_phase_current_3p"] = i_calc.metadata
 
-        # 8. Primary resolution preserving coexistence:
-        # If measured exists, primary reflects measured, calculated is preserved in coexistence field.
-        # If only calculated exists, primary points to calculated.
-        primary_s = measured_s or calculated_s
-        primary_pf = measured_pf or calculated_pf
+        # 8. Primary resolution preserving coexistence (explicit usability, never truthiness):
+        primary_s = _resolve_primary_measurement(
+            measured=measured_s,
+            calculated=calculated_s,
+            field_name="apparent_power",
+            timestamp=timestamp,
+            issues=issues,
+            require_non_negative=True,
+            expected_dimension="apparent_power",
+        )
+        primary_pf = _resolve_primary_measurement(
+            measured=measured_pf,
+            calculated=calculated_pf,
+            field_name="power_factor",
+            timestamp=timestamp,
+            issues=issues,
+            require_non_negative=False,
+        )
 
         features = ElectricalFeaturesResult(
             is_computed=True,

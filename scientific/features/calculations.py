@@ -16,13 +16,18 @@ Scientific Invariants:
 - No silent clamping of out-of-domain results.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from scientific.contracts.enums import EvidenceClassification, IssueSeverity, MeasurementQuality
-from scientific.contracts.issues import ERR_CALIBRATION_EXPIRED, ERR_INVALID_INPUT_QUALITY, ProcessingIssue
-from scientific.contracts.measurement import Measurement
+from scientific.contracts.issues import (
+    ERR_CALIBRATION_EXPIRED,
+    ERR_INVALID_INPUT_QUALITY,
+    ERR_MISSING_TIMESTAMP,
+    ProcessingIssue,
+)
+from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
 
 _UNUSABLE_QUALITIES = frozenset({
     MeasurementQuality.BAD,
@@ -30,6 +35,101 @@ _UNUSABLE_QUALITIES = frozenset({
     MeasurementQuality.MISSING,
     MeasurementQuality.CALIBRATION_EXPIRED,
 })
+
+
+def _is_finite_number(val: Any) -> bool:
+    """Returns True only for non-bool real numbers that are finite as float."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
+
+
+def _validate_calc_timestamp(
+    ts: Any,
+    field_name: str,
+) -> Optional[ProcessingIssue]:
+    """Validates strict UTC timestamp without silent coercion or wall-clock synthesis."""
+    try:
+        _validate_strict_utc_timestamp(ts, f"{field_name} timestamp")
+        return None
+    except ValueError as ex:
+        msg = str(ex)
+        code = "ERR_NON_UTC_TIMESTAMP" if "offset" in msg and "naive" not in msg and "timezone-aware" not in msg else "ERR_TIMEZONE_NAIVE"
+        if not isinstance(ts, datetime):
+            code = "ERR_INVALID_TIMESTAMP_TYPE"
+        return ProcessingIssue(
+            stage="features",
+            severity=IssueSeverity.CRITICAL,
+            code=code,
+            message=msg,
+            field_name=field_name,
+            timestamp=None,
+        )
+
+
+def _validate_input_timestamps(
+    named_inputs: List[Tuple[str, Optional[Measurement[float]]]],
+    explicit_ts: Optional[datetime],
+    field_name: str,
+    issue_ts: Optional[datetime],
+) -> Optional[ProcessingIssue]:
+    """
+    Validates strict UTC timestamps on all participating inputs, pairwise synchronization,
+    and consistency against any explicitly supplied calculation timestamp.
+    """
+    present: List[Tuple[str, datetime]] = []
+    for label, meas in named_inputs:
+        if meas is None:
+            continue
+        ts_err = _validate_calc_timestamp(meas.timestamp, field_name)
+        if ts_err is not None:
+            return ts_err
+        present.append((label, meas.timestamp))
+
+    if len(present) > 1:
+        ref_label, ref_ts = present[0]
+        for label, ts in present[1:]:
+            if ts != ref_ts:
+                details = ", ".join(f"{l}={t.isoformat()}" for l, t in present)
+                return ProcessingIssue(
+                    stage="features",
+                    severity=IssueSeverity.CRITICAL,
+                    code="ERR_MISMATCHED_TIMESTAMPS",
+                    message=f"Cannot calculate {field_name}: mismatched input timestamps ({details}).",
+                    field_name=field_name,
+                    timestamp=issue_ts,
+                )
+
+    if explicit_ts is not None and present:
+        ref_label, ref_ts = present[0]
+        if explicit_ts != ref_ts:
+            return ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_MISMATCHED_TIMESTAMPS",
+                message=(
+                    f"Cannot calculate {field_name}: explicit timestamp {explicit_ts.isoformat()} "
+                    f"conflicts with input timestamp {ref_label}={ref_ts.isoformat()}."
+                ),
+                field_name=field_name,
+                timestamp=issue_ts,
+            )
+
+    return None
+
+
+def _safe_mean_of_three(a: float, b: float, c: float) -> Optional[float]:
+    """
+    Overflow-safe arithmetic mean of three finite floats.
+    Uses (a + b + c) / 3.0 when the sum is finite to preserve standard rounding;
+    falls back to (a / 3.0) + (b / 3.0) + (c / 3.0) when the intermediate sum overflows.
+    """
+    total = a + b + c
+    mean = (total / 3.0) if math.isfinite(total) else ((a / 3.0) + (b / 3.0) + (c / 3.0))
+    return mean if math.isfinite(mean) else None
 
 
 def _propagate_evidence(evidences: List[EvidenceClassification]) -> EvidenceClassification:
@@ -127,17 +227,36 @@ def calculate_apparent_power(
     timestamp: datetime,
 ) -> Tuple[Optional[Measurement[float]], List[ProcessingIssue]]:
     """
-    Computes apparent power from active and reactive power:
-    S = sqrt(P² + Q²)
+    Computes apparent power from active and reactive power using overflow-safe math.hypot:
+    S = hypot(P, Q) = sqrt(P² + Q²)
 
     Units:
     kW + kVAR -> kVA
     W + VAR -> VA
     MW + MVAR -> MVA
 
-    Output evidence: strictly CALCULATED.
+    Preserves conservative evidence and quality propagation from inputs.
+    Rejects bool, NaN, infinity, and overflowed non-finite results.
     """
     issues: List[ProcessingIssue] = []
+
+    # 0. Strict UTC Timestamp Check (no wall-clock synthesis or naive coercion)
+    if timestamp is None:
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code=ERR_MISSING_TIMESTAMP,
+                message="Cannot calculate apparent power: deterministic UTC timestamp is missing.",
+                field_name="apparent_power",
+                timestamp=None,
+            )
+        )
+        return None, issues
+    ts_issue = _validate_calc_timestamp(timestamp, "apparent_power")
+    if ts_issue is not None:
+        issues.append(ts_issue)
+        return None, issues
 
     # 1. Missing Data Check
     if p is None or p.value is None:
@@ -172,14 +291,25 @@ def calculate_apparent_power(
         issues.extend(q_issues)
         return None, issues
 
-    # 2. Non-Finite Checks
-    if not math.isfinite(p.value) or not math.isfinite(q.value):
+    # 1c. Timestamp synchronization & explicit timestamp consistency check
+    ts_sync_issue = _validate_input_timestamps(
+        [("P", p), ("Q", q)],
+        explicit_ts=timestamp,
+        field_name="apparent_power",
+        issue_ts=timestamp,
+    )
+    if ts_sync_issue is not None:
+        issues.append(ts_sync_issue)
+        return None, issues
+
+    # 2. Non-Finite / Boolean Checks
+    if not _is_finite_number(p.value) or not _is_finite_number(q.value):
         issues.append(
             ProcessingIssue(
                 stage="features",
                 severity=IssueSeverity.CRITICAL,
                 code="ERR_NON_FINITE_INPUT",
-                message=f"Non-finite input encountered: P={p.value}, Q={q.value}.",
+                message=f"Invalid or non-finite input encountered: P={p.value!r}, Q={q.value!r}.",
                 field_name="apparent_power",
                 timestamp=timestamp,
             )
@@ -194,20 +324,20 @@ def calculate_apparent_power(
     out_unit = "kVA"
     if p_unit == "kw" and q_unit == "kvar":
         out_unit = "kVA"
-        p_val = p.value
-        q_val = q.value
+        p_val = float(p.value)
+        q_val = float(q.value)
     elif p_unit == "w" and q_unit == "var":
         out_unit = "VA"
-        p_val = p.value
-        q_val = q.value
+        p_val = float(p.value)
+        q_val = float(q.value)
     elif p_unit == "mw" and q_unit == "mvar":
         out_unit = "MVA"
-        p_val = p.value
-        q_val = q.value
+        p_val = float(p.value)
+        q_val = float(q.value)
     else:
         # Cross-prefix normalization to canonical kW & kVAR -> kVA
-        p_canon = normalize_power_to_canonical_kva(p.value, p.unit)
-        q_canon = normalize_power_to_canonical_kva(q.value, q.unit)
+        p_canon = normalize_power_to_canonical_kva(float(p.value), p.unit)
+        q_canon = normalize_power_to_canonical_kva(float(q.value), q.unit)
         if p_canon is None or q_canon is None:
             issues.append(
                 ProcessingIssue(
@@ -224,12 +354,41 @@ def calculate_apparent_power(
         q_val = q_canon
         out_unit = "kVA"
 
-    # 4. Deterministic Calculation: S = sqrt(P² + Q²)
-    s_val = math.sqrt(p_val * p_val + q_val * q_val)
+    # Guard post-scaling finiteness
+    if not math.isfinite(p_val) or not math.isfinite(q_val):
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NUMERICAL_OVERFLOW",
+                message=f"Scaled power inputs exceed finite floating-point range: P={p.value} {p.unit}, Q={q.value} {q.unit}.",
+                field_name="apparent_power",
+                timestamp=timestamp,
+            )
+        )
+        return None, issues
+
+    # 4. Overflow-Safe Deterministic Calculation: S = hypot(P, Q)
+    s_val = math.hypot(p_val, q_val)
+    if not math.isfinite(s_val):
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NUMERICAL_OVERFLOW",
+                message=(
+                    f"Calculated apparent power exceeds finite floating-point range "
+                    f"(P={p.value} {p.unit}, Q={q.value} {q.unit})."
+                ),
+                field_name="apparent_power",
+                timestamp=timestamp,
+            )
+        )
+        return None, issues
 
     provenance_meta = {
         "formula_id": "APPARENT_POWER_FROM_P_Q",
-        "equation": "sqrt(P^2 + Q^2)",
+        "equation": "hypot(P, Q)",
         "inputs": {
             "p": {"value": p.value, "unit": p.unit, "evidence": p.evidence.value},
             "q": {"value": q.value, "unit": q.unit, "evidence": q.evidence.value},
@@ -274,7 +433,53 @@ def calculate_power_factor(
     - If calculated |PF| > 1.0, domain validation fails with a structured issue.
     """
     issues: List[ProcessingIssue] = []
-    calc_ts = timestamp or (p.timestamp if p else datetime.now(timezone.utc))
+
+    # 0. Deterministic Strict UTC Timestamp Resolution (no wall-clock fallback)
+    if timestamp is not None:
+        ts_issue = _validate_calc_timestamp(timestamp, "power_factor")
+        if ts_issue is not None:
+            issues.append(ts_issue)
+            return None, issues
+        calc_ts: Optional[datetime] = timestamp
+    else:
+        ts_sync_early = _validate_input_timestamps(
+            [("P", p), ("S", s)],
+            explicit_ts=None,
+            field_name="power_factor",
+            issue_ts=None,
+        )
+        if ts_sync_early is not None:
+            issues.append(ts_sync_early)
+            return None, issues
+        calc_ts = p.timestamp if (p is not None and p.timestamp is not None) else (
+            s.timestamp if (s is not None and s.timestamp is not None) else None
+        )
+        if calc_ts is None:
+            issues.append(
+                ProcessingIssue(
+                    stage="features",
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_MISSING_TIMESTAMP,
+                    message=(
+                        "Cannot calculate power factor: no authoritative UTC timestamp provided. "
+                        "Wall-clock fallback is prohibited."
+                    ),
+                    field_name="power_factor",
+                    timestamp=None,
+                )
+            )
+            return None, issues
+
+    # Verify input timestamp synchronization AND consistency with explicit timestamp
+    ts_sync_issue = _validate_input_timestamps(
+        [("P", p), ("S", s)],
+        explicit_ts=timestamp,
+        field_name="power_factor",
+        issue_ts=calc_ts,
+    )
+    if ts_sync_issue is not None:
+        issues.append(ts_sync_issue)
+        return None, issues
 
     # 1. Missing Data Check
     if p is None or p.value is None:
@@ -309,23 +514,23 @@ def calculate_power_factor(
         issues.extend(q_issues)
         return None, issues
 
-    # 2. Non-Finite Check
-    if not math.isfinite(p.value) or not math.isfinite(s.value):
+    # 2. Non-Finite / Boolean Check
+    if not _is_finite_number(p.value) or not _is_finite_number(s.value):
         issues.append(
             ProcessingIssue(
                 stage="features",
                 severity=IssueSeverity.CRITICAL,
                 code="ERR_NON_FINITE_INPUT",
-                message=f"Non-finite input encountered: P={p.value}, S={s.value}.",
+                message=f"Invalid or non-finite input encountered: P={p.value!r}, S={s.value!r}.",
                 field_name="power_factor",
                 timestamp=calc_ts,
             )
         )
         return None, issues
 
-    # 3. Unit-Independent Numerical Safety Check on S
-    # Normalize S to canonical kVA for unit-independent near-zero check
-    s_canon = normalize_power_to_canonical_kva(s.value, s.unit)
+    # 3. Unit-Independent Domain & Numerical Safety Checks on S
+    # Normalize S to canonical kVA for unit-independent checks
+    s_canon = normalize_power_to_canonical_kva(float(s.value), s.unit)
     if s_canon is None:
         # Fallback if unit unrecognized
         issues.append(
@@ -335,6 +540,35 @@ def calculate_power_factor(
                 code="ERR_INCOMPATIBLE_UNITS",
                 message=f"Unrecognized apparent power unit '{s.unit}' for power factor calculation.",
                 field_name="power_factor",
+                timestamp=calc_ts,
+            )
+        )
+        return None, issues
+
+    if not math.isfinite(s_canon):
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NUMERICAL_OVERFLOW",
+                message=f"Scaled apparent power S={s.value} {s.unit} exceeds finite floating-point range.",
+                field_name="power_factor",
+                timestamp=calc_ts,
+            )
+        )
+        return None, issues
+
+    if s_canon < 0.0:
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_PHYSICAL_DOMAIN_VIOLATION",
+                message=(
+                    f"Apparent power magnitude cannot be negative (got S={s.value} {s.unit}). "
+                    f"Silent conversion to abs(S) is prohibited."
+                ),
+                field_name="apparent_power",
                 timestamp=calc_ts,
             )
         )
@@ -358,7 +592,7 @@ def calculate_power_factor(
         return None, issues
 
     # 4. Normalize P and S to identical units (canonical kW and kVA)
-    p_canon = normalize_power_to_canonical_kva(p.value, p.unit)
+    p_canon = normalize_power_to_canonical_kva(float(p.value), p.unit)
     if p_canon is None:
         issues.append(
             ProcessingIssue(
@@ -372,8 +606,33 @@ def calculate_power_factor(
         )
         return None, issues
 
+    if not math.isfinite(p_canon):
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NUMERICAL_OVERFLOW",
+                message=f"Scaled active power P={p.value} {p.unit} exceeds finite floating-point range.",
+                field_name="power_factor",
+                timestamp=calc_ts,
+            )
+        )
+        return None, issues
+
     # 5. Deterministic Calculation: PF = P / S
     raw_pf = p_canon / s_canon
+    if not math.isfinite(raw_pf):
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NUMERICAL_OVERFLOW",
+                message=f"Calculated power factor is non-finite (P={p.value} {p.unit}, S={s.value} {s.unit}).",
+                field_name="power_factor",
+                timestamp=calc_ts,
+            )
+        )
+        return None, issues
 
     # 6. Domain Validation (No Silent Clamping!)
     # Floating-point tolerance for exact unity comparison:
@@ -440,6 +699,24 @@ def calculate_three_phase_average_voltage(
     """
     issues: List[ProcessingIssue] = []
 
+    # 0. Strict UTC Timestamp Check (no wall-clock synthesis or naive coercion)
+    if timestamp is None:
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code=ERR_MISSING_TIMESTAMP,
+                message="Cannot calculate three-phase average voltage: deterministic UTC timestamp is missing.",
+                field_name="average_phase_voltage",
+                timestamp=None,
+            )
+        )
+        return None, issues
+    ts_issue = _validate_calc_timestamp(timestamp, "average_phase_voltage")
+    if ts_issue is not None:
+        issues.append(ts_issue)
+        return None, issues
+
     # Check that all three phases exist
     missing_phases = []
     if va is None or va.value is None:
@@ -471,14 +748,25 @@ def calculate_three_phase_average_voltage(
         issues.extend(q_issues)
         return None, issues
 
-    # Non-finite check
-    if not (math.isfinite(va.value) and math.isfinite(vb.value) and math.isfinite(vc.value)):
+    # Timestamp synchronization & explicit timestamp consistency check
+    ts_sync_issue = _validate_input_timestamps(
+        [("VA", va), ("VB", vb), ("VC", vc)],
+        explicit_ts=timestamp,
+        field_name="average_phase_voltage",
+        issue_ts=timestamp,
+    )
+    if ts_sync_issue is not None:
+        issues.append(ts_sync_issue)
+        return None, issues
+
+    # Non-finite / boolean check
+    if not (_is_finite_number(va.value) and _is_finite_number(vb.value) and _is_finite_number(vc.value)):
         issues.append(
             ProcessingIssue(
                 stage="features",
                 severity=IssueSeverity.CRITICAL,
                 code="ERR_NON_FINITE_INPUT",
-                message="Non-finite input encountered in phase voltages.",
+                message="Invalid or non-finite input encountered in phase voltages.",
                 field_name="average_phase_voltage",
                 timestamp=timestamp,
             )
@@ -499,7 +787,19 @@ def calculate_three_phase_average_voltage(
         )
         return None, issues
 
-    v_avg = (va.value + vb.value + vc.value) / 3.0
+    v_avg = _safe_mean_of_three(float(va.value), float(vb.value), float(vc.value))
+    if v_avg is None:
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NUMERICAL_OVERFLOW",
+                message="Calculated three-phase average voltage exceeds finite floating-point range.",
+                field_name="average_phase_voltage",
+                timestamp=timestamp,
+            )
+        )
+        return None, issues
 
     provenance_meta = {
         "formula_id": "AVERAGE_PHASE_VOLTAGE_3P",
@@ -543,6 +843,24 @@ def calculate_three_phase_average_current(
     """
     issues: List[ProcessingIssue] = []
 
+    # 0. Strict UTC Timestamp Check (no wall-clock synthesis or naive coercion)
+    if timestamp is None:
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code=ERR_MISSING_TIMESTAMP,
+                message="Cannot calculate three-phase average current: deterministic UTC timestamp is missing.",
+                field_name="average_phase_current",
+                timestamp=None,
+            )
+        )
+        return None, issues
+    ts_issue = _validate_calc_timestamp(timestamp, "average_phase_current")
+    if ts_issue is not None:
+        issues.append(ts_issue)
+        return None, issues
+
     # Check that all three phases exist
     missing_phases = []
     if ia is None or ia.value is None:
@@ -574,14 +892,25 @@ def calculate_three_phase_average_current(
         issues.extend(q_issues)
         return None, issues
 
-    # Non-finite check
-    if not (math.isfinite(ia.value) and math.isfinite(ib.value) and math.isfinite(ic.value)):
+    # Timestamp synchronization & explicit timestamp consistency check
+    ts_sync_issue = _validate_input_timestamps(
+        [("IA", ia), ("IB", ib), ("IC", ic)],
+        explicit_ts=timestamp,
+        field_name="average_phase_current",
+        issue_ts=timestamp,
+    )
+    if ts_sync_issue is not None:
+        issues.append(ts_sync_issue)
+        return None, issues
+
+    # Non-finite / boolean check
+    if not (_is_finite_number(ia.value) and _is_finite_number(ib.value) and _is_finite_number(ic.value)):
         issues.append(
             ProcessingIssue(
                 stage="features",
                 severity=IssueSeverity.CRITICAL,
                 code="ERR_NON_FINITE_INPUT",
-                message="Non-finite input encountered in phase currents.",
+                message="Invalid or non-finite input encountered in phase currents.",
                 field_name="average_phase_current",
                 timestamp=timestamp,
             )
@@ -602,7 +931,19 @@ def calculate_three_phase_average_current(
         )
         return None, issues
 
-    i_avg = (ia.value + ib.value + ic.value) / 3.0
+    i_avg = _safe_mean_of_three(float(ia.value), float(ib.value), float(ic.value))
+    if i_avg is None:
+        issues.append(
+            ProcessingIssue(
+                stage="features",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NUMERICAL_OVERFLOW",
+                message="Calculated three-phase average current exceeds finite floating-point range.",
+                field_name="average_phase_current",
+                timestamp=timestamp,
+            )
+        )
+        return None, issues
 
     provenance_meta = {
         "formula_id": "AVERAGE_PHASE_CURRENT_3P",
