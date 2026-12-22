@@ -322,6 +322,52 @@ class ThermalModelParameters:
         return issues
 
 
+def validate_thermal_asset_id(asset_id: Any) -> str:
+    """
+    Strictly validates a thermal analysis asset identifier.
+    Rejects non-strings, empty strings, whitespace-only strings, and leading/trailing whitespace.
+    Never silently trims or substitutes a default identifier.
+    """
+    if not isinstance(asset_id, str):
+        raise ValueError(
+            f"asset_id must be a non-empty string (got {type(asset_id).__name__}: {asset_id!r})."
+        )
+    if not asset_id or not asset_id.strip():
+        raise ValueError("asset_id must be a non-empty, non-whitespace string.")
+    if asset_id != asset_id.strip():
+        raise ValueError(
+            f"asset_id must not contain leading or trailing whitespace (got {asset_id!r})."
+        )
+    return asset_id
+
+
+def validate_continuity_tolerance_seconds(value: Any) -> float:
+    """
+    Strictly validates continuity_tolerance_seconds.
+    Accepts finite non-negative numeric values (0.0 denotes strict continuity).
+    Rejects bool, NaN, +/-Infinity, negative values, non-numeric types, and
+    integers that overflow float conversion. No arbitrary upper bound is enforced.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"continuity_tolerance_seconds must be a finite non-negative numeric value "
+            f"(not bool), got {value!r}."
+        )
+    try:
+        numeric = float(value)
+    except OverflowError as ex:
+        raise ValueError(
+            f"continuity_tolerance_seconds could not be converted to a finite float (got {value!r})."
+        ) from ex
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise ValueError(
+            f"continuity_tolerance_seconds must be finite and >= 0.0 (got {value!r})."
+        )
+    if numeric == 0.0:
+        return 0.0
+    return numeric
+
+
 @dataclass(frozen=True)
 class ThermalAnalysisInput:
     """
@@ -345,3 +391,7 @@ class ThermalAnalysisInput:
     loading: Optional[TransformerLoadingResult] = None
     ambient_temp: Optional[Measurement[float]] = None
     asset_spec: Optional[TransformerAssetSpec] = None
+
+    def __post_init__(self) -> None:
+        validate_thermal_asset_id(self.asset_id)
+        validate_continuity_tolerance_seconds(self.continuity_tolerance_seconds)

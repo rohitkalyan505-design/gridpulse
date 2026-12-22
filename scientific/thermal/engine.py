@@ -53,6 +53,8 @@ from scientific.contracts.results import (
 from scientific.thermal.contracts import (
     ThermalAnalysisInput,
     ThermalModelParameters,
+    validate_continuity_tolerance_seconds,
+    validate_thermal_asset_id,
 )
 from scientific.thermal.solver import (
     IEEE_REF_TEMP_NON_UPGRADED_C,
@@ -70,6 +72,10 @@ from scientific.thermal.solver import (
 
 
 STAGE_NAME = "thermal_analysis_engine"
+
+ERR_INVALID_ASSET_ID = "ERR_INVALID_ASSET_ID"
+ERR_INVALID_CONTINUITY_TOLERANCE = "ERR_INVALID_CONTINUITY_TOLERANCE"
+WARN_THERMAL_SERIES_LENGTH_MISMATCH = "WARN_THERMAL_SERIES_LENGTH_MISMATCH"
 
 _QUALITY_RANK: Dict[MeasurementQuality, int] = {
     MeasurementQuality.GOOD: 0,
@@ -110,6 +116,20 @@ def _modeled_output_evidence(ev: EvidenceClassification) -> EvidenceClassificati
     if ev in (EvidenceClassification.UNKNOWN, EvidenceClassification.INFERRED):
         return ev
     return EvidenceClassification.MODELED
+
+
+def _is_usable_scalar_temperature(raw_value: Any) -> bool:
+    """
+    Returns True iff raw_value is a real, non-bool, finite numeric scalar.
+    Rejects None, bool, non-numeric types (e.g., str, complex), NaN, +/-Inf,
+    and integers that overflow float conversion.
+    """
+    if raw_value is None or isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(raw_value))
+    except OverflowError:
+        return False
 
 
 def _validate_thermal_timestamp(
@@ -173,6 +193,48 @@ class ThermalCalculationEngine:
         all_issues: List[ProcessingIssue] = []
 
         # ----------------------------------------------------------------------
+        # 0. Defensive Runtime Guards for Asset Identity (N-08) & Tolerance (N-02)
+        # ----------------------------------------------------------------------
+        # Executes BEFORE parameter validation, chronology, provenance creation,
+        # or state initialization (including when loading_results is empty) to
+        # protect against bypassed or mutated ThermalAnalysisInput instances.
+        runtime_guard_failed = False
+        validated_asset_id: Optional[str] = None
+        try:
+            validated_asset_id = validate_thermal_asset_id(input_data.asset_id)
+        except ValueError as ex:
+            all_issues.append(
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_INVALID_ASSET_ID,
+                    message=str(ex),
+                    field_name="asset_id",
+                    timestamp=None,
+                )
+            )
+            runtime_guard_failed = True
+
+        tol_seconds: Optional[float] = None
+        try:
+            tol_seconds = validate_continuity_tolerance_seconds(input_data.continuity_tolerance_seconds)
+        except ValueError as ex:
+            all_issues.append(
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_INVALID_CONTINUITY_TOLERANCE,
+                    message=str(ex),
+                    field_name="continuity_tolerance_seconds",
+                    timestamp=None,
+                )
+            )
+            runtime_guard_failed = True
+
+        if runtime_guard_failed or validated_asset_id is None or tol_seconds is None:
+            return [], all_issues
+
+        # ----------------------------------------------------------------------
         # 1. Validation of Mandatory Standards & Parameters
         # ----------------------------------------------------------------------
         model_standard = input_data.thermal_model_standard
@@ -229,7 +291,7 @@ class ThermalCalculationEngine:
             param_issues = parameters.validate_for_high_consequence(
                 model_standard,
                 stage=STAGE_NAME,
-                expected_asset_id=input_data.asset_id,
+                expected_asset_id=validated_asset_id,
             )
             all_issues.extend(param_issues)
             has_param_errors = any(i.severity == IssueSeverity.CRITICAL for i in param_issues)
@@ -237,8 +299,71 @@ class ThermalCalculationEngine:
         else:
             parameters_valid = False
 
-        # Loading records inspection
+        # Loading records inspection & auxiliary thermal-series length diagnostics (N-06)
         loading_records = input_data.loading_results
+        n_samples = len(loading_records)
+        amb_series = input_data.ambient_temperature_series
+        oil_series = input_data.measured_top_oil_series
+        hs_series = input_data.measured_hot_spot_series
+
+        series_mismatch_issues: List[ProcessingIssue] = []
+        series_mismatch_meta: Dict[str, Dict[str, Any]] = {}
+        for series_name, series_values in (
+            ("ambient_temperature_series", amb_series),
+            ("measured_top_oil_series", oil_series),
+            ("measured_hot_spot_series", hs_series),
+        ):
+            if series_values is None:
+                continue
+            actual_len = len(series_values)
+            if actual_len != n_samples:
+                unmatched_count = abs(actual_len - n_samples)
+                if actual_len < n_samples:
+                    mismatch_kind = "short"
+                    detail = (
+                        f"Positions {actual_len}..{n_samples - 1} are missing and remain None "
+                        f"(no values are fabricated)."
+                    )
+                    meta_entry: Dict[str, Any] = {
+                        "mismatch_kind": mismatch_kind,
+                        "expected_length": n_samples,
+                        "actual_length": actual_len,
+                        "unmatched_count": unmatched_count,
+                        "missing_indices": list(range(actual_len, n_samples)),
+                    }
+                else:
+                    mismatch_kind = "long"
+                    trailing_indices = list(range(n_samples, actual_len))
+                    trailing_entries = list(series_values[n_samples:])
+                    preview_items = trailing_entries[:10]
+                    preview = repr(preview_items) if len(trailing_entries) <= 10 else f"{repr(preview_items)[:-1]}, ...]"
+                    detail = (
+                        f"Unmatched trailing entries at indices {n_samples}..{actual_len - 1} "
+                        f"({preview}) have no corresponding loading record and are preserved in diagnostics."
+                    )
+                    meta_entry = {
+                        "mismatch_kind": mismatch_kind,
+                        "expected_length": n_samples,
+                        "actual_length": actual_len,
+                        "unmatched_count": unmatched_count,
+                        "unmatched_trailing_indices": trailing_indices,
+                        "unmatched_trailing_entries": trailing_entries,
+                    }
+                mismatch_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.WARNING,
+                    code=WARN_THERMAL_SERIES_LENGTH_MISMATCH,
+                    message=(
+                        f"Auxiliary series '{series_name}' length mismatch: expected {n_samples}, "
+                        f"actual {actual_len}, unmatched entries={unmatched_count}. {detail}"
+                    ),
+                    field_name=series_name,
+                    timestamp=None,
+                )
+                series_mismatch_issues.append(mismatch_issue)
+                all_issues.append(mismatch_issue)
+                series_mismatch_meta[series_name] = meta_entry
+
         if not loading_records:
             return [], all_issues
 
@@ -249,7 +374,6 @@ class ThermalCalculationEngine:
         # - ONLY loading_ratio_pu.timestamp is authoritative.
         # - peak_loading_timestamp and calculation_provenance timestamps are NEVER used.
         # - Zero wall-clock fallback and zero silent timezone coercion.
-        n_samples = len(loading_records)
         timestamps: List[Optional[datetime]] = []
         timestamp_errors: List[Optional[Tuple[str, str]]] = []
         has_chronology_error = False
@@ -300,11 +424,7 @@ class ThermalCalculationEngine:
                     )
                 )
 
-        amb_series = input_data.ambient_temperature_series or [None] * n_samples
-        oil_series = input_data.measured_top_oil_series or [None] * n_samples
-        hs_series = input_data.measured_hot_spot_series or [None] * n_samples
-
-        tolerance_hours = input_data.continuity_tolerance_seconds / 3600.0
+        tolerance_hours = tol_seconds / 3600.0
 
         # State tracking across steps
         delta_oil_prev: Optional[float] = None
@@ -378,9 +498,12 @@ class ThermalCalculationEngine:
                 has_incomplete_interval = True
                 has_chronology_error = True
 
+                q_raw_amb = amb_series[k] if (amb_series is not None and k < len(amb_series)) else None
+                q_raw_oil = oil_series[k] if (oil_series is not None and k < len(oil_series)) else None
+                q_raw_hs = hs_series[k] if (hs_series is not None and k < len(hs_series)) else None
                 q_provenance: Dict[str, Any] = {
                     "engine_version": self.engine_version,
-                    "asset_id": input_data.asset_id,
+                    "asset_id": validated_asset_id,
                     "status": "QUARANTINED_INVALID_TIMESTAMP",
                     "thermal_model_standard": (
                         model_standard.value if hasattr(model_standard, "value") else str(model_standard)
@@ -396,14 +519,22 @@ class ThermalCalculationEngine:
                         else str(input_data.insulation_system)
                     ),
                     "loading_ratio_pu": None,
-                    "continuity_tolerance_seconds": input_data.continuity_tolerance_seconds,
+                    "continuity_tolerance_seconds": tol_seconds,
+                    "ambient_temperature_supplied": (q_raw_amb is not None),
+                    "ambient_temperature_usable": _is_usable_scalar_temperature(q_raw_amb),
+                    "measured_top_oil_supplied": (q_raw_oil is not None),
+                    "measured_top_oil_usable": _is_usable_scalar_temperature(q_raw_oil),
+                    "measured_hot_spot_supplied": (q_raw_hs is not None),
+                    "measured_hot_spot_usable": _is_usable_scalar_temperature(q_raw_hs),
                 }
+                if series_mismatch_meta:
+                    q_provenance["series_length_mismatches"] = dict(series_mismatch_meta)
                 step_results.append(
                     ThermalStateResult(
                         is_computed=False,
                         forward_interval_result=None,
                         timestamp=None,
-                        asset_id=input_data.asset_id,
+                        asset_id=validated_asset_id,
                         thermal_model_standard=model_standard if isinstance(model_standard, ThermalModelStandard) else None,
                         aging_standard=aging_standard if isinstance(aging_standard, AgingStandardPreference) else None,
                         insulation_system=input_data.insulation_system,
@@ -415,9 +546,11 @@ class ThermalCalculationEngine:
                 )
                 continue
 
-            # Ingest ambient (reject bool, NaN, Inf)
-            raw_amb = amb_series[k] if k < len(amb_series) else None
-            if raw_amb is not None and not isinstance(raw_amb, bool) and math.isfinite(raw_amb):
+            # Ingest ambient (reject None, bool, non-numeric, NaN, Inf); never collapse None with empty []
+            amb_missing_from_short_series = (amb_series is not None and k >= len(amb_series))
+            raw_amb = amb_series[k] if (amb_series is not None and k < len(amb_series)) else None
+            amb_usable = _is_usable_scalar_temperature(raw_amb)
+            if amb_usable:
                 amb_meas = Measurement(
                     value=float(raw_amb),
                     unit="°C",
@@ -428,12 +561,14 @@ class ThermalCalculationEngine:
             else:
                 amb_meas = None
 
-            # Ingest raw sensor measurements (reject bool, NaN, Inf)
-            raw_oil = oil_series[k] if k < len(oil_series) else None
-            has_oil_sensor = raw_oil is not None and not isinstance(raw_oil, bool) and math.isfinite(raw_oil)
+            # Ingest raw sensor measurements (reject None, bool, non-numeric, NaN, Inf)
+            oil_missing_from_short_series = (oil_series is not None and k >= len(oil_series))
+            raw_oil = oil_series[k] if (oil_series is not None and k < len(oil_series)) else None
+            has_oil_sensor = _is_usable_scalar_temperature(raw_oil)
 
-            raw_hs = hs_series[k] if k < len(hs_series) else None
-            has_hs_sensor = raw_hs is not None and not isinstance(raw_hs, bool) and math.isfinite(raw_hs)
+            hs_missing_from_short_series = (hs_series is not None and k >= len(hs_series))
+            raw_hs = hs_series[k] if (hs_series is not None and k < len(hs_series)) else None
+            has_hs_sensor = _is_usable_scalar_temperature(raw_hs)
 
             # Strict loading validation (S-01 / S-07):
             # Missing or invalid loading is NEVER substituted with k_loading = 0.0.
@@ -583,11 +718,11 @@ class ThermalCalculationEngine:
                         if not prior.is_computed:
                             prior_valid = False
                             prior_reject_reason = "prior state is not marked is_computed=True"
-                        elif prior.asset_id != input_data.asset_id:
+                        elif prior.asset_id != validated_asset_id:
                             prior_valid = False
                             prior_reject_code = ERR_ASSET_ID_MISMATCH
                             prior_reject_reason = (
-                                f"prior state asset_id '{prior.asset_id}' does not match '{input_data.asset_id}'"
+                                f"prior state asset_id '{prior.asset_id}' does not match '{validated_asset_id}'"
                             )
                         else:
                             valid_prior_ts, prior_ts_code, prior_ts_msg = _validate_thermal_timestamp(
@@ -1071,10 +1206,43 @@ class ThermalCalculationEngine:
                     prev_step_hs_evidence = EvidenceClassification.MODELED
                     prev_step_severed = True
 
+            # Make modeled fallbacks triggered by short auxiliary series explicit (N-06)
+            short_series_modeled_fallbacks: List[str] = []
+            if oil_missing_from_short_series and top_oil_temp is not None and top_oil_temp.evidence != EvidenceClassification.MEASURED:
+                short_series_modeled_fallbacks.append("top_oil_temp_c")
+                fb_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.WARNING,
+                    code=WARN_THERMAL_SERIES_LENGTH_MISMATCH,
+                    message=(
+                        f"Sample {k} ({ts_k.isoformat()}) has no entry in short 'measured_top_oil_series'; "
+                        f"top_oil_temp_c fell back to {top_oil_temp.evidence.value} estimate."
+                    ),
+                    field_name="measured_top_oil_series",
+                    timestamp=ts_k,
+                )
+                step_issues.append(fb_issue)
+                all_issues.append(fb_issue)
+            if hs_missing_from_short_series and hot_spot_temp is not None and hot_spot_temp.evidence != EvidenceClassification.MEASURED:
+                short_series_modeled_fallbacks.append("hot_spot_temp_c")
+                fb_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.WARNING,
+                    code=WARN_THERMAL_SERIES_LENGTH_MISMATCH,
+                    message=(
+                        f"Sample {k} ({ts_k.isoformat()}) has no entry in short 'measured_hot_spot_series'; "
+                        f"hot_spot_temp_c fell back to {hot_spot_temp.evidence.value} estimate."
+                    ),
+                    field_name="measured_hot_spot_series",
+                    timestamp=ts_k,
+                )
+                step_issues.append(fb_issue)
+                all_issues.append(fb_issue)
+
             # Calculation provenance record
             provenance: Dict[str, Any] = {
                 "engine_version": self.engine_version,
-                "asset_id": input_data.asset_id,
+                "asset_id": validated_asset_id,
                 "thermal_model_standard": (
                     model_standard.value if hasattr(model_standard, "value") else str(model_standard)
                     if model_standard else None
@@ -1093,8 +1261,18 @@ class ThermalCalculationEngine:
                 "faa_reference_temperature_c": faa_ref_t,
                 "v_reference_temperature_c": v_ref_t,
                 "loading_ratio_pu": k_loading,
-                "continuity_tolerance_seconds": input_data.continuity_tolerance_seconds,
+                "continuity_tolerance_seconds": tol_seconds,
+                "ambient_temperature_supplied": (not amb_missing_from_short_series and amb_series is not None and raw_amb is not None),
+                "ambient_temperature_usable": amb_usable,
+                "measured_top_oil_supplied": (not oil_missing_from_short_series and oil_series is not None and raw_oil is not None),
+                "measured_top_oil_usable": has_oil_sensor,
+                "measured_hot_spot_supplied": (not hs_missing_from_short_series and hs_series is not None and raw_hs is not None),
+                "measured_hot_spot_usable": has_hs_sensor,
             }
+            if series_mismatch_meta:
+                provenance["series_length_mismatches"] = dict(series_mismatch_meta)
+            if short_series_modeled_fallbacks:
+                provenance["short_series_modeled_fallbacks"] = list(short_series_modeled_fallbacks)
 
             step_res = ThermalStateResult(
                 is_computed=(top_oil_temp is not None or hot_spot_temp is not None or faa_meas is not None),
@@ -1108,7 +1286,7 @@ class ThermalCalculationEngine:
                 aging_acceleration_factor=faa_meas if aging_standard == AgingStandardPreference.IEEE else v_meas,
                 forward_interval_result=forward_result,
                 timestamp=ts_k,
-                asset_id=input_data.asset_id,
+                asset_id=validated_asset_id,
                 thermal_model_standard=model_standard if isinstance(model_standard, ThermalModelStandard) else None,
                 aging_standard=aging_standard if isinstance(aging_standard, AgingStandardPreference) else None,
                 insulation_system=input_data.insulation_system,
@@ -1120,6 +1298,11 @@ class ThermalCalculationEngine:
                 calculation_provenance=provenance,
             )
             step_results.append(step_res)
+
+        # Attach batch-level auxiliary series mismatch warnings to every returned step result (N-06)
+        if series_mismatch_issues:
+            for sr in step_results:
+                sr.issues.extend(series_mismatch_issues)
 
         # ----------------------------------------------------------------------
         # 4. Batch-Level Cumulative Loss-of-Life Resolution
@@ -1179,7 +1362,7 @@ class ThermalCalculationEngine:
                 ref_p = parameters.reference_life_hours
                 if (
                     ref_p.is_approved_for_high_consequence()
-                    and ref_p.applicable_asset_id == input_data.asset_id
+                    and ref_p.applicable_asset_id == validated_asset_id
                     and not isinstance(ref_p.value, bool)
                     and math.isfinite(ref_p.value)
                     and ref_p.value > 0.0

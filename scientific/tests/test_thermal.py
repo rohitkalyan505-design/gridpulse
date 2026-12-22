@@ -54,8 +54,14 @@ from scientific.thermal.contracts import (
     ProvenancedParameter,
     ThermalAnalysisInput,
     ThermalModelParameters,
+    validate_continuity_tolerance_seconds,
 )
-from scientific.thermal.engine import ThermalCalculationEngine
+from scientific.thermal.engine import (
+    ERR_INVALID_ASSET_ID,
+    ERR_INVALID_CONTINUITY_TOLERANCE,
+    ThermalCalculationEngine,
+    WARN_THERMAL_SERIES_LENGTH_MISMATCH,
+)
 from scientific.thermal.solver import (
     calculate_iec_relative_ageing_rate,
     calculate_iec_ultimate_hot_spot_rise,
@@ -1419,6 +1425,447 @@ class TestStage341ThermalTimestampDeterminism(unittest.TestCase):
         self.assertTrue(res[2].is_thermal_quarantined)
         self.assertIsNone(res[2].hot_spot_temp_c)
         self.assertFalse(res[2].is_integration_complete)
+
+
+class TestStage342ThermalInputHardening(unittest.TestCase):
+    """Regression tests for Stage 3.4.2 (N-02 tolerance, N-06 series lengths, N-08 asset_id)."""
+
+    def setUp(self):
+        self.engine = ThermalCalculationEngine()
+        self.t0 = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(hours=1)
+        self.t2 = self.t1 + timedelta(hours=1)
+        self.params = make_valid_ieee_params("TX-01")
+
+    def _make_input(
+        self,
+        *,
+        asset_id="TX-01",
+        loading=None,
+        params="DEFAULT",
+        amb=None,
+        oil=None,
+        hs=None,
+        prior=None,
+        tol=7200.0,
+    ):
+        return ThermalAnalysisInput(
+            asset_id=asset_id,
+            loading_results=(
+                [make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)]
+                if loading is None
+                else loading
+            ),
+            thermal_parameters=self.params if params == "DEFAULT" else params,
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=amb,
+            measured_top_oil_series=oil,
+            measured_hot_spot_series=hs,
+            initial_prior_thermal_state=prior,
+            continuity_tolerance_seconds=tol,
+        )
+
+    def _bypass_field(self, inp, field_name, value):
+        object.__setattr__(inp, field_name, value)
+        return inp
+
+    # --- N-02: continuity_tolerance_seconds ---
+
+    def test_n02_accepts_zero_and_positive_finite_tolerances(self):
+        for valid_tol in (0, 0.0, 900.0, 7200.0, 5e-324, 1e308):
+            inp = self._make_input(amb=[30.0, 30.0], oil=[85.0, 85.0], hs=[110.0, 110.0], tol=valid_tol)
+            self.assertEqual(inp.continuity_tolerance_seconds, valid_tol)
+            res, issues = self.engine.analyze_batch(inp)
+            self.assertEqual(len(res), 2)
+            self.assertFalse(any(i.code == ERR_INVALID_CONTINUITY_TOLERANCE for i in issues))
+
+    def test_n02_zero_tolerance_enforces_strict_continuity(self):
+        # Consecutive samples 1 hour apart MUST trigger a gap under tol=0.0
+        inp_gap = self._make_input(amb=[30.0, 30.0], oil=[85.0, 85.0], hs=[110.0, 110.0], tol=0.0)
+        res_gap, issues_gap = self.engine.analyze_batch(inp_gap)
+        self.assertTrue(res_gap[0].is_continuity_break)
+        self.assertFalse(res_gap[0].is_integration_complete)
+        self.assertTrue(any(i.code == WARN_TELEMETRY_GAP for i in issues_gap))
+
+        # Simultaneous boundary handoff prior (elapsed == 0.0) remains accepted under tol=0.0
+        prior_same = ThermalStateResult(
+            is_computed=True,
+            timestamp=self.t0,
+            asset_id="TX-01",
+            top_oil_rise_k=Measurement(55.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0),
+            hot_spot_rise_k=Measurement(25.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0),
+        )
+        res_same, iss_same = self.engine.analyze_batch(
+            self._make_input(loading=[make_loading_record(1.0, self.t0)], amb=[30.0], prior=prior_same, tol=0.0)
+        )
+        self.assertFalse(res_same[0].is_thermal_quarantined)
+        self.assertFalse(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in iss_same))
+
+        # Any strictly older prior (elapsed > 0.0) MUST be rejected under tol=0.0
+        t_prev = self.t0 - timedelta(seconds=1)
+        prior_old = ThermalStateResult(
+            is_computed=True,
+            timestamp=t_prev,
+            asset_id="TX-01",
+            top_oil_rise_k=Measurement(55.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, t_prev),
+            hot_spot_rise_k=Measurement(25.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, t_prev),
+        )
+        res_old, iss_old = self.engine.analyze_batch(
+            self._make_input(loading=[make_loading_record(1.0, self.t0)], amb=[30.0], prior=prior_old, tol=0.0)
+        )
+        self.assertTrue(res_old[0].is_thermal_quarantined)
+        self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in iss_old))
+
+    def test_n02_rejects_invalid_tolerances_in_constructor(self):
+        invalid_values = [
+            -0.001,
+            -10.0,
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "900",
+            "",
+            None,
+            [900.0],
+            object(),
+        ]
+        for bad_tol in invalid_values:
+            with self.assertRaises(ValueError, msg=f"Should reject tol={bad_tol!r}"):
+                self._make_input(tol=bad_tol)
+
+    def test_n02_rejects_huge_integers_with_chained_overflow_value_error(self):
+        for huge in (10**400, -(10**400)):
+            with self.assertRaises(ValueError, msg=f"Should reject huge tol") as ctx:
+                self._make_input(tol=huge)
+            self.assertIsInstance(ctx.exception.__cause__, OverflowError)
+
+    def test_n02_runtime_guard_blocks_bypassed_tolerance_including_empty_loading(self):
+        bypass_cases = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -10.0,
+            True,
+            False,
+            "900",
+            None,
+            10**400,
+            -(10**400),
+        ]
+        for loading in ([make_loading_record(1.0, self.t0)], []):
+            for bad_tol in bypass_cases:
+                inp = self._make_input(loading=loading, tol=7200.0)
+                self._bypass_field(inp, "continuity_tolerance_seconds", bad_tol)
+                res, issues = self.engine.analyze_batch(inp)
+                self.assertEqual(res, [])
+                self.assertEqual(len(issues), 1)
+                self.assertEqual(issues[0].code, ERR_INVALID_CONTINUITY_TOLERANCE)
+                self.assertEqual(issues[0].severity, IssueSeverity.CRITICAL)
+                self.assertEqual(issues[0].field_name, "continuity_tolerance_seconds")
+                self.assertIsNone(issues[0].timestamp)
+
+    # --- N-06: auxiliary thermal-series length diagnostics ---
+
+    def test_n06_equal_lengths_and_none_produce_no_mismatch_warning(self):
+        inp_eq = self._make_input(amb=[30.0, 30.0], oil=[85.0, 85.0], hs=[110.0, 110.0])
+        res_eq, iss_eq = self.engine.analyze_batch(inp_eq)
+        self.assertFalse(any(i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH for i in iss_eq))
+        self.assertEqual(res_eq[1].top_oil_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertEqual(res_eq[1].hot_spot_temp_c.evidence, EvidenceClassification.MEASURED)
+
+        inp_none = self._make_input(amb=None, oil=None, hs=None)
+        res_none, iss_none = self.engine.analyze_batch(inp_none)
+        self.assertFalse(any(i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH for i in iss_none))
+        self.assertIsNone(res_none[0].ambient_temp_c)
+        self.assertIsNone(res_none[0].top_oil_temp_c)
+        self.assertIsNone(res_none[0].hot_spot_temp_c)
+
+    def test_n06_short_and_long_ambient_series(self):
+        # Short ambient: missing index 1 stays None, no fabricated value
+        res_s, iss_s = self.engine.analyze_batch(
+            self._make_input(amb=[30.0], oil=[85.0, 85.0], hs=[110.0, 110.0])
+        )
+        mismatches = [i for i in iss_s if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH]
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0].severity, IssueSeverity.WARNING)
+        self.assertEqual(mismatches[0].field_name, "ambient_temperature_series")
+        self.assertIsNone(mismatches[0].timestamp)
+        self.assertIn("expected 2", mismatches[0].message)
+        self.assertIn("actual 1", mismatches[0].message)
+        self.assertIn("unmatched entries=1", mismatches[0].message)
+        self.assertEqual(res_s[0].ambient_temp_c.value, 30.0)
+        self.assertIsNone(res_s[1].ambient_temp_c)
+        self.assertFalse(res_s[1].calculation_provenance["ambient_temperature_supplied"])
+        self.assertTrue(any(i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH for i in res_s[1].issues))
+
+        # Long ambient: extra trailing entry preserved in diagnostics & provenance
+        res_l, iss_l = self.engine.analyze_batch(
+            self._make_input(amb=[30.0, 31.0, 99.5], oil=[85.0, 85.0], hs=[110.0, 110.0])
+        )
+        mismatches_l = [i for i in iss_l if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH]
+        self.assertEqual(len(mismatches_l), 1)
+        self.assertIn("99.5", mismatches_l[0].message)
+        self.assertIn("expected 2", mismatches_l[0].message)
+        self.assertIn("actual 3", mismatches_l[0].message)
+        self.assertEqual(
+            res_l[0].calculation_provenance["series_length_mismatches"]["ambient_temperature_series"]["unmatched_trailing_entries"],
+            [99.5],
+        )
+
+    def test_n06_short_and_long_top_oil_series_with_explicit_fallback_warning(self):
+        # Short top-oil causes modeled fallback at index 1 — must be visibly warned & recorded
+        res_s, iss_s = self.engine.analyze_batch(
+            self._make_input(amb=[30.0, 30.0], oil=[85.0], hs=[110.0, 110.0])
+        )
+        self.assertEqual(res_s[0].top_oil_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertEqual(res_s[1].top_oil_temp_c.evidence, EvidenceClassification.MODELED)
+        self.assertFalse(res_s[1].calculation_provenance["measured_top_oil_supplied"])
+        self.assertIn("top_oil_temp_c", res_s[1].calculation_provenance["short_series_modeled_fallbacks"])
+        oil_warns = [i for i in iss_s if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH and i.field_name == "measured_top_oil_series"]
+        self.assertEqual(len(oil_warns), 2)  # 1 batch mismatch + 1 step fallback warning
+        self.assertTrue(any(i.timestamp is None and "expected 2" in i.message for i in oil_warns))
+        self.assertTrue(any(i.timestamp == self.t1 and "MODELED" in i.message for i in oil_warns))
+
+        # Long top-oil preserves unmatched trailing entry
+        res_l, iss_l = self.engine.analyze_batch(
+            self._make_input(amb=[30.0, 30.0], oil=[85.0, 86.0, 91.2], hs=[110.0, 110.0])
+        )
+        self.assertEqual(
+            res_l[1].calculation_provenance["series_length_mismatches"]["measured_top_oil_series"]["unmatched_trailing_entries"],
+            [91.2],
+        )
+        self.assertTrue(any("91.2" in i.message for i in iss_l if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH))
+
+    def test_n06_short_and_long_hot_spot_series_with_explicit_fallback_warning(self):
+        res_s, iss_s = self.engine.analyze_batch(
+            self._make_input(amb=[30.0, 30.0], oil=[85.0, 85.0], hs=[110.0])
+        )
+        self.assertEqual(res_s[0].hot_spot_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertEqual(res_s[1].hot_spot_temp_c.evidence, EvidenceClassification.MODELED)
+        self.assertFalse(res_s[1].calculation_provenance["measured_hot_spot_supplied"])
+        self.assertIn("hot_spot_temp_c", res_s[1].calculation_provenance["short_series_modeled_fallbacks"])
+        hs_warns = [i for i in iss_s if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH and i.field_name == "measured_hot_spot_series"]
+        self.assertEqual(len(hs_warns), 2)
+        self.assertTrue(any(i.timestamp == self.t1 and "MODELED" in i.message for i in hs_warns))
+
+        res_l, iss_l = self.engine.analyze_batch(
+            self._make_input(amb=[30.0, 30.0], oil=[85.0, 85.0], hs=[110.0, 111.0, 125.0])
+        )
+        self.assertEqual(
+            res_l[0].calculation_provenance["series_length_mismatches"]["measured_hot_spot_series"]["unmatched_trailing_entries"],
+            [125.0],
+        )
+        self.assertTrue(any("125.0" in i.message for i in iss_l if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH))
+
+    def test_n06_explicit_empty_series_distinct_from_none(self):
+        res, issues = self.engine.analyze_batch(
+            self._make_input(amb=[], oil=[], hs=[])
+        )
+        batch_warns = [
+            i for i in issues
+            if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH and i.timestamp is None
+        ]
+        self.assertEqual(len(batch_warns), 3)
+        self.assertEqual(
+            {i.field_name for i in batch_warns},
+            {"ambient_temperature_series", "measured_top_oil_series", "measured_hot_spot_series"},
+        )
+        for w in batch_warns:
+            self.assertIn("expected 2", w.message)
+            self.assertIn("actual 0", w.message)
+            self.assertIn("unmatched entries=2", w.message)
+        for sr in res:
+            self.assertIsNone(sr.ambient_temp_c)
+            self.assertIsNone(sr.top_oil_temp_c)
+            self.assertIsNone(sr.hot_spot_temp_c)
+            self.assertFalse(sr.is_integration_complete)
+
+    def test_n06_multiple_mismatched_series_with_empty_loading_results(self):
+        res, issues = self.engine.analyze_batch(
+            self._make_input(loading=[], amb=[30.0], oil=[85.0, 86.0], hs=[])
+        )
+        self.assertEqual(res, [])
+        mismatches = [i for i in issues if i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH]
+        self.assertEqual(len(mismatches), 2)
+        self.assertEqual(
+            {i.field_name for i in mismatches},
+            {"ambient_temperature_series", "measured_top_oil_series"},
+        )
+        for m in mismatches:
+            self.assertIn("expected 0", m.message)
+            self.assertIsNone(m.timestamp)
+
+    # --- N-08: asset_id validation ---
+
+    def test_n08_rejects_invalid_asset_ids_in_constructor(self):
+        invalid_ids = ["", "   ", "\t\n", " TX-01", "TX-01 ", " TX-01 ", "TX-01\n", None, 123, 1.5, True, False]
+        for bad_id in invalid_ids:
+            with self.assertRaises(ValueError, msg=f"Should reject asset_id={bad_id!r}"):
+                self._make_input(asset_id=bad_id)
+
+    def test_n08_runtime_guard_blocks_bypassed_asset_id_and_cannot_bypass_param_check(self):
+        bypass_ids = ["", "   ", " TX-01 ", None, 123, True]
+        for params in (self.params, None):
+            for bad_id in bypass_ids:
+                inp = self._make_input(asset_id="TX-01", params=params, loading=[make_loading_record(1.0, self.t0)])
+                self._bypass_field(inp, "asset_id", bad_id)
+                res, issues = self.engine.analyze_batch(inp)
+                self.assertEqual(res, [])
+                self.assertEqual(len(issues), 1)
+                self.assertEqual(issues[0].code, ERR_INVALID_ASSET_ID)
+                self.assertEqual(issues[0].severity, IssueSeverity.CRITICAL)
+                self.assertEqual(issues[0].field_name, "asset_id")
+                self.assertIsNone(issues[0].timestamp)
+
+    def test_n08_combined_bypass_reports_both_critical_issues(self):
+        inp = self._make_input(asset_id="TX-01", tol=7200.0)
+        self._bypass_field(inp, "asset_id", None)
+        self._bypass_field(inp, "continuity_tolerance_seconds", float("nan"))
+        res, issues = self.engine.analyze_batch(inp)
+        self.assertEqual(res, [])
+        self.assertEqual(
+            {i.code for i in issues},
+            {ERR_INVALID_ASSET_ID, ERR_INVALID_CONTINUITY_TOLERANCE},
+        )
+
+    def test_n08_validate_for_high_consequence_default_remains_compatible(self):
+        issues = self.params.validate_for_high_consequence(ThermalModelStandard.IEEE)
+        self.assertFalse(any(i.severity == IssueSeverity.CRITICAL for i in issues))
+
+    def test_stage342_preserves_stage341_timestamp_quarantine_and_series_diagnostics(self):
+        naive_ts = datetime(2026, 12, 22, 7, 0, 0)
+        bad_meas = Measurement(1.0, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t1)
+        object.__setattr__(bad_meas, "timestamp", naive_ts)
+        bad_lr = TransformerLoadingResult(is_computed=True, loading_ratio_pu=bad_meas, peak_loading_timestamp=self.t1)
+
+        res, issues = self.engine.analyze_batch(
+            self._make_input(
+                loading=[make_loading_record(1.0, self.t0), bad_lr],
+                amb=[30.0, 30.0, 42.0],
+                oil=[85.0, None],
+                hs=[110.0, None],
+            )
+        )
+        self.assertEqual(res[0].timestamp, self.t0)
+        self.assertIsNone(res[1].timestamp)
+        self.assertTrue(res[1].is_thermal_quarantined)
+        self.assertFalse(res[0].is_integration_complete)
+        self.assertIsNone(res[0].cumulative_aging_hours)
+        self.assertIn("ambient_temperature_series", res[1].calculation_provenance["series_length_mismatches"])
+        self.assertTrue(any(i.code == "ERR_TIMEZONE_NAIVE" for i in issues))
+        self.assertTrue(any(i.code == WARN_THERMAL_SERIES_LENGTH_MISMATCH for i in res[1].issues))
+
+    # --- L-01: *_supplied vs *_usable provenance semantics ---
+
+    def test_l01_supplied_vs_usable_flags_in_normal_provenance(self):
+        # Test None, valid finite, NaN, +inf, -inf, invalid types (bool, str, complex, huge int)
+        cases = [
+            (None, False, False),
+            (30.0, True, True),
+            (0, True, True),
+            (float("nan"), True, False),
+            (float("inf"), True, False),
+            (float("-inf"), True, False),
+            (True, True, False),
+            ("30.0", True, False),
+            (complex(30.0, 0.0), True, False),
+            (10**400, True, False),
+        ]
+        for raw_val, exp_supplied, exp_usable in cases:
+            res, _ = self.engine.analyze_batch(
+                self._make_input(
+                    loading=[make_loading_record(1.0, self.t0)],
+                    amb=[raw_val],
+                    oil=[raw_val],
+                    hs=[raw_val],
+                )
+            )
+            prov = res[0].calculation_provenance
+            self.assertEqual(prov["ambient_temperature_supplied"], exp_supplied, msg=f"amb {raw_val!r}")
+            self.assertEqual(prov["ambient_temperature_usable"], exp_usable, msg=f"amb {raw_val!r}")
+            self.assertEqual(prov["measured_top_oil_supplied"], exp_supplied, msg=f"oil {raw_val!r}")
+            self.assertEqual(prov["measured_top_oil_usable"], exp_usable, msg=f"oil {raw_val!r}")
+            self.assertEqual(prov["measured_hot_spot_supplied"], exp_supplied, msg=f"hs {raw_val!r}")
+            self.assertEqual(prov["measured_hot_spot_usable"], exp_usable, msg=f"hs {raw_val!r}")
+            if not exp_usable:
+                self.assertIsNone(res[0].ambient_temp_c, msg=f"amb {raw_val!r}")
+                self.assertIsNone(res[0].top_oil_temp_c, msg=f"oil {raw_val!r}")
+                self.assertIsNone(res[0].hot_spot_temp_c, msg=f"hs {raw_val!r}")
+
+    def test_l01_supplied_vs_usable_flags_in_quarantined_provenance(self):
+        naive_ts = datetime(2026, 12, 22, 7, 0, 0)
+        bad_meas = Measurement(1.0, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t0)
+        object.__setattr__(bad_meas, "timestamp", naive_ts)
+        bad_lr = TransformerLoadingResult(is_computed=True, loading_ratio_pu=bad_meas, peak_loading_timestamp=self.t0)
+
+        res, _ = self.engine.analyze_batch(
+            self._make_input(
+                loading=[bad_lr],
+                amb=[None],
+                oil=[float("nan")],
+                hs=[85.0],
+            )
+        )
+        q_prov = res[0].calculation_provenance
+        self.assertEqual(q_prov["status"], "QUARANTINED_INVALID_TIMESTAMP")
+        self.assertFalse(q_prov["ambient_temperature_supplied"])
+        self.assertFalse(q_prov["ambient_temperature_usable"])
+        self.assertTrue(q_prov["measured_top_oil_supplied"])
+        self.assertFalse(q_prov["measured_top_oil_usable"])
+        self.assertTrue(q_prov["measured_hot_spot_supplied"])
+        self.assertTrue(q_prov["measured_hot_spot_usable"])
+
+    def test_l01_invalid_supplied_sensors_preserve_inferred_and_modeled_fallback_evidence(self):
+        for prior_ev in (EvidenceClassification.INFERRED, EvidenceClassification.MODELED):
+            prior = ThermalStateResult(
+                is_computed=True,
+                timestamp=self.t0,
+                asset_id="TX-01",
+                top_oil_rise_k=Measurement(55.0, "K", prior_ev, MeasurementQuality.GOOD, self.t0),
+                hot_spot_rise_k=Measurement(25.0, "K", prior_ev, MeasurementQuality.GOOD, self.t0),
+            )
+            res, _ = self.engine.analyze_batch(
+                self._make_input(
+                    loading=[make_loading_record(1.0, self.t0)],
+                    amb=[30.0],
+                    oil=[float("nan")],
+                    hs=["bad"],
+                    prior=prior,
+                )
+            )
+            prov = res[0].calculation_provenance
+            self.assertTrue(prov["measured_top_oil_supplied"])
+            self.assertFalse(prov["measured_top_oil_usable"])
+            self.assertTrue(prov["measured_hot_spot_supplied"])
+            self.assertFalse(prov["measured_hot_spot_usable"])
+            self.assertEqual(res[0].top_oil_temp_c.evidence, prior_ev)
+            self.assertEqual(res[0].hot_spot_temp_c.evidence, prior_ev)
+
+    # --- L-02: canonical positive zero ---
+
+    def test_l02_negative_zero_canonicalizes_to_positive_zero(self):
+        for raw_zero in (0, 0.0, -0.0):
+            normalized = validate_continuity_tolerance_seconds(raw_zero)
+            self.assertEqual(normalized, 0.0)
+            self.assertGreater(math.copysign(1.0, normalized), 0.0, msg=f"Expected +0.0 for {raw_zero!r}")
+
+        res, issues = self.engine.analyze_batch(
+            self._make_input(
+                loading=[make_loading_record(1.0, self.t0)],
+                amb=[30.0],
+                oil=[85.0],
+                hs=[110.0],
+                tol=-0.0,
+            )
+        )
+        self.assertFalse(any(i.code == ERR_INVALID_CONTINUITY_TOLERANCE for i in issues))
+        prov_tol = res[0].calculation_provenance["continuity_tolerance_seconds"]
+        self.assertEqual(prov_tol, 0.0)
+        self.assertGreater(math.copysign(1.0, prov_tol), 0.0)
 
 
 if __name__ == "__main__":
