@@ -259,9 +259,9 @@ or standard library unittest:
 python -m unittest discover -s scientific -p "test_*.py" -v
 ```
 
-**Results:**
-- Total tests: **163 passed** (119 historical Steps 1–5 + 44 Step 6 tests).
-- Regression suite: 17 dedicated Step 6 audit regression tests covering F-01 through F-07.
+**Results (Stage 2 verification via `unittest`):**
+
+- Total tests: **190 passed** (163 baseline + 27 Stage 2 regression tests across validation, loading, thermal, and imbalance).
 - Skipped / Failed: **0**.
-- Execution duration: ~0.51s (pytest) / ~0.04s (unittest).
+- Note: `pytest` is not installed in `.venv`; verification uses standard library `unittest` (`.\.venv\Scripts\python.exe -m unittest discover -s scientific/tests -p "test_*.py" -v`).
 

@@ -390,5 +390,96 @@ class TestElectricalCalculations(unittest.TestCase):
         self.assertIn("apparent_power_from_p_q", feat_dict["calculation_provenance"])
 
 
+class TestStage2EvidencePropagation(unittest.TestCase):
+    """Targeted correction pass regression tests for S-04 evidence & quality propagation in features/calculations.py."""
+
+    def setUp(self):
+        self.asset_id = "TX-EVIDENCE-01"
+        self.ts = datetime(2026, 10, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _m(
+        self,
+        val: float,
+        unit: str,
+        evidence: EvidenceClassification = EvidenceClassification.MEASURED,
+        quality: MeasurementQuality = MeasurementQuality.GOOD,
+    ) -> Measurement[float]:
+        return Measurement(value=val, unit=unit, evidence=evidence, quality=quality, timestamp=self.ts)
+
+    def test_all_four_functions_measured_produce_calculated_good(self):
+        s, _ = calculate_apparent_power(self._m(80.0, "kW"), self._m(60.0, "kVAR"), self.asset_id, self.ts)
+        self.assertEqual(s.evidence, EvidenceClassification.CALCULATED)
+        self.assertEqual(s.quality, MeasurementQuality.GOOD)
+
+        pf, _ = calculate_power_factor(self._m(80.0, "kW"), self._m(100.0, "kVA"), asset_id=self.asset_id, timestamp=self.ts)
+        self.assertEqual(pf.evidence, EvidenceClassification.CALCULATED)
+        self.assertEqual(pf.quality, MeasurementQuality.GOOD)
+
+        vavg, _ = calculate_three_phase_average_voltage(self._m(230.0, "V"), self._m(231.0, "V"), self._m(229.0, "V"), self.asset_id, self.ts)
+        self.assertEqual(vavg.evidence, EvidenceClassification.CALCULATED)
+        self.assertEqual(vavg.quality, MeasurementQuality.GOOD)
+
+        iavg, _ = calculate_three_phase_average_current(self._m(10.0, "A"), self._m(12.0, "A"), self._m(11.0, "A"), self.asset_id, self.ts)
+        self.assertEqual(iavg.evidence, EvidenceClassification.CALCULATED)
+        self.assertEqual(iavg.quality, MeasurementQuality.GOOD)
+
+    def test_all_four_functions_preserve_modeled_and_inferred_evidence(self):
+        for ev in (EvidenceClassification.MODELED, EvidenceClassification.INFERRED):
+            s, _ = calculate_apparent_power(self._m(80.0, "kW", ev), self._m(60.0, "kVAR"), self.asset_id, self.ts)
+            self.assertEqual(s.evidence, ev)
+            self.assertEqual(s.quality, MeasurementQuality.GOOD)
+
+            pf, _ = calculate_power_factor(self._m(80.0, "kW", ev), self._m(100.0, "kVA"), asset_id=self.asset_id, timestamp=self.ts)
+            self.assertEqual(pf.evidence, ev)
+
+            vavg, _ = calculate_three_phase_average_voltage(self._m(230.0, "V"), self._m(231.0, "V", ev), self._m(229.0, "V"), self.asset_id, self.ts)
+            self.assertEqual(vavg.evidence, ev)
+
+            iavg, _ = calculate_three_phase_average_current(self._m(10.0, "A"), self._m(12.0, "A"), self._m(11.0, "A", ev), self.asset_id, self.ts)
+            self.assertEqual(iavg.evidence, ev)
+
+    def test_mixed_modeled_and_inferred_preserves_inferred(self):
+        s, _ = calculate_apparent_power(
+            self._m(80.0, "kW", EvidenceClassification.MODELED),
+            self._m(60.0, "kVAR", EvidenceClassification.INFERRED),
+            self.asset_id,
+            self.ts,
+        )
+        self.assertEqual(s.evidence, EvidenceClassification.INFERRED)
+
+        vavg, _ = calculate_three_phase_average_voltage(
+            self._m(230.0, "V", EvidenceClassification.MEASURED),
+            self._m(231.0, "V", EvidenceClassification.MODELED),
+            self._m(229.0, "V", EvidenceClassification.INFERRED),
+            self.asset_id,
+            self.ts,
+        )
+        self.assertEqual(vavg.evidence, EvidenceClassification.INFERRED)
+
+    def test_all_four_functions_reject_unknown_evidence_and_unusable_quality(self):
+        # UNKNOWN evidence
+        self.assertIsNone(calculate_apparent_power(self._m(80.0, "kW", EvidenceClassification.UNKNOWN), self._m(60.0, "kVAR"), self.asset_id, self.ts)[0])
+        self.assertIsNone(calculate_power_factor(self._m(80.0, "kW", EvidenceClassification.UNKNOWN), self._m(100.0, "kVA"), asset_id=self.asset_id, timestamp=self.ts)[0])
+        self.assertIsNone(calculate_three_phase_average_voltage(self._m(230.0, "V", EvidenceClassification.UNKNOWN), self._m(230.0, "V"), self._m(230.0, "V"), self.asset_id, self.ts)[0])
+        self.assertIsNone(calculate_three_phase_average_current(self._m(10.0, "A", EvidenceClassification.UNKNOWN), self._m(10.0, "A"), self._m(10.0, "A"), self.asset_id, self.ts)[0])
+
+        # Unusable qualities
+        for bad_q in (MeasurementQuality.BAD, MeasurementQuality.OUT_OF_RANGE, MeasurementQuality.CALIBRATION_EXPIRED):
+            self.assertIsNone(calculate_apparent_power(self._m(80.0, "kW", quality=bad_q), self._m(60.0, "kVAR"), self.asset_id, self.ts)[0])
+            self.assertIsNone(calculate_power_factor(self._m(80.0, "kW"), self._m(100.0, "kVA", quality=bad_q), asset_id=self.asset_id, timestamp=self.ts)[0])
+            self.assertIsNone(calculate_three_phase_average_voltage(self._m(230.0, "V", quality=bad_q), self._m(230.0, "V"), self._m(230.0, "V"), self.asset_id, self.ts)[0])
+            self.assertIsNone(calculate_three_phase_average_current(self._m(10.0, "A", quality=bad_q), self._m(10.0, "A"), self._m(10.0, "A"), self.asset_id, self.ts)[0])
+
+        # SUSPECT propagates cleanly with INFERRED evidence
+        s_sus, _ = calculate_apparent_power(
+            self._m(80.0, "kW", EvidenceClassification.INFERRED, MeasurementQuality.SUSPECT),
+            self._m(60.0, "kVAR", EvidenceClassification.MODELED, MeasurementQuality.GOOD),
+            self.asset_id,
+            self.ts,
+        )
+        self.assertEqual(s_sus.evidence, EvidenceClassification.INFERRED)
+        self.assertEqual(s_sus.quality, MeasurementQuality.SUSPECT)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,8 @@ from scientific.contracts.enums import (
     ThermalModelStandard,
 )
 from scientific.contracts.issues import (
+    ERR_ASSET_ID_MISMATCH,
+    ERR_INVALID_LOADING_QUALITY,
     ERR_UNESTABLISHED_INITIAL_THERMAL_STATE,
     ERR_UNSPECIFIED_AGING_STANDARD,
     ERR_UNSPECIFIED_THERMAL_MODEL_STANDARD,
@@ -67,6 +69,46 @@ from scientific.thermal.solver import (
 
 
 STAGE_NAME = "thermal_analysis_engine"
+
+_QUALITY_RANK: Dict[MeasurementQuality, int] = {
+    MeasurementQuality.GOOD: 0,
+    MeasurementQuality.SUSPECT: 1,
+    MeasurementQuality.MISSING: 2,
+    MeasurementQuality.CALIBRATION_EXPIRED: 3,
+    MeasurementQuality.OUT_OF_RANGE: 4,
+    MeasurementQuality.BAD: 5,
+}
+
+
+def _worst_quality(a: MeasurementQuality, b: MeasurementQuality) -> MeasurementQuality:
+    """Returns the more severe (less trustworthy) quality classification."""
+    return a if _QUALITY_RANK.get(a, 0) >= _QUALITY_RANK.get(b, 0) else b
+
+
+_EVIDENCE_RANK: Dict[EvidenceClassification, int] = {
+    EvidenceClassification.MEASURED: 0,
+    EvidenceClassification.CALCULATED: 1,
+    EvidenceClassification.MODELED: 2,
+    EvidenceClassification.INFERRED: 3,
+    EvidenceClassification.UNKNOWN: 4,
+}
+
+
+def _worst_evidence(a: EvidenceClassification, b: EvidenceClassification) -> EvidenceClassification:
+    """Returns the more conservative (weaker) evidence classification."""
+    return a if _EVIDENCE_RANK.get(a, 0) >= _EVIDENCE_RANK.get(b, 0) else b
+
+
+def _modeled_output_evidence(ev: EvidenceClassification) -> EvidenceClassification:
+    """
+    Preserves weaker evidence conservatively for derived thermal model outputs:
+    - UNKNOWN  -> UNKNOWN
+    - INFERRED -> INFERRED (never upgraded to MODELED or CALCULATED)
+    - Otherwise (MEASURED / CALCULATED / MODELED) -> MODELED
+    """
+    if ev in (EvidenceClassification.UNKNOWN, EvidenceClassification.INFERRED):
+        return ev
+    return EvidenceClassification.MODELED
 
 
 class ThermalCalculationEngine:
@@ -142,7 +184,11 @@ class ThermalCalculationEngine:
             )
             parameters_valid = False
         elif thermal_model_valid:
-            param_issues = parameters.validate_for_high_consequence(model_standard, stage=STAGE_NAME)
+            param_issues = parameters.validate_for_high_consequence(
+                model_standard,
+                stage=STAGE_NAME,
+                expected_asset_id=input_data.asset_id,
+            )
             all_issues.extend(param_issues)
             has_param_errors = any(i.severity == IssueSeverity.CRITICAL for i in param_issues)
             parameters_valid = not has_param_errors
@@ -216,8 +262,21 @@ class ThermalCalculationEngine:
         # State tracking across steps
         delta_oil_prev: Optional[float] = None
         delta_hs_prev: Optional[float] = None
+        prev_step_severed: bool = False
+        prev_step_oil_quality: MeasurementQuality = MeasurementQuality.GOOD
+        prev_step_hs_quality: MeasurementQuality = MeasurementQuality.GOOD
+        prev_step_oil_evidence: EvidenceClassification = EvidenceClassification.MODELED
+        prev_step_hs_evidence: EvidenceClassification = EvidenceClassification.MODELED
         has_incomplete_interval: bool = False
+        batch_has_suspect: bool = False
         step_results: List[ThermalStateResult] = []
+
+        _unusable_loading_qualities = frozenset({
+            MeasurementQuality.BAD,
+            MeasurementQuality.OUT_OF_RANGE,
+            MeasurementQuality.MISSING,
+            MeasurementQuality.CALIBRATION_EXPIRED,
+        })
 
         # ----------------------------------------------------------------------
         # 3. Main Step Execution Loop
@@ -227,9 +286,9 @@ class ThermalCalculationEngine:
             ts_k = timestamps[k]
             lr_k = loading_records[k]
 
-            # Ingest ambient
+            # Ingest ambient (reject bool, NaN, Inf)
             raw_amb = amb_series[k] if k < len(amb_series) else None
-            if raw_amb is not None and not math.isnan(raw_amb) and not math.isinf(raw_amb):
+            if raw_amb is not None and not isinstance(raw_amb, bool) and math.isfinite(raw_amb):
                 amb_meas = Measurement(
                     value=float(raw_amb),
                     unit="°C",
@@ -240,18 +299,79 @@ class ThermalCalculationEngine:
             else:
                 amb_meas = None
 
-            # Ingest raw sensor measurements
+            # Ingest raw sensor measurements (reject bool, NaN, Inf)
             raw_oil = oil_series[k] if k < len(oil_series) else None
-            has_oil_sensor = raw_oil is not None and not math.isnan(raw_oil) and not math.isinf(raw_oil)
+            has_oil_sensor = raw_oil is not None and not isinstance(raw_oil, bool) and math.isfinite(raw_oil)
 
             raw_hs = hs_series[k] if k < len(hs_series) else None
-            has_hs_sensor = raw_hs is not None and not math.isnan(raw_hs) and not math.isinf(raw_hs)
+            has_hs_sensor = raw_hs is not None and not isinstance(raw_hs, bool) and math.isfinite(raw_hs)
 
-            # Loading ratio K_k
-            if lr_k.loading_ratio_pu is not None and lr_k.loading_ratio_pu.value is not None:
-                k_loading = float(lr_k.loading_ratio_pu.value)
+            # Strict loading validation (S-01 / S-07):
+            # Missing or invalid loading is NEVER substituted with k_loading = 0.0.
+            # Explicit valid 0.0 loading remains valid and distinct from missing telemetry.
+            k_loading: Optional[float] = None
+            loading_valid = False
+            loading_quality = MeasurementQuality.MISSING
+            load_meas = lr_k.loading_ratio_pu if lr_k is not None else None
+            if load_meas is None or load_meas.value is None:
+                miss_load_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code="ERR_INSUFFICIENT_TELEMETRY",
+                    message=(
+                        f"Loading ratio is missing at {ts_k.isoformat()}. "
+                        f"Zero loading is NEVER assumed; thermal propagation is halted for this interval."
+                    ),
+                    field_name="loading_ratio_pu",
+                    timestamp=ts_k,
+                )
+                step_issues.append(miss_load_issue)
+                all_issues.append(miss_load_issue)
+            elif (
+                load_meas.quality in _unusable_loading_qualities
+                or load_meas.evidence == EvidenceClassification.UNKNOWN
+            ):
+                bad_load_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_INVALID_LOADING_QUALITY,
+                    message=(
+                        f"Loading ratio at {ts_k.isoformat()} has untrusted "
+                        f"quality={load_meas.quality.value}, evidence={load_meas.evidence.value}. "
+                        f"Thermal propagation is halted for this interval."
+                    ),
+                    field_name="loading_ratio_pu",
+                    timestamp=ts_k,
+                )
+                step_issues.append(bad_load_issue)
+                all_issues.append(bad_load_issue)
+                loading_quality = load_meas.quality
+            elif (
+                isinstance(load_meas.value, bool)
+                or not isinstance(load_meas.value, (int, float))
+                or not math.isfinite(load_meas.value)
+                or load_meas.value < 0.0
+            ):
+                inv_load_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_INVALID_LOADING_QUALITY,
+                    message=(
+                        f"Loading ratio {load_meas.value!r} at {ts_k.isoformat()} is invalid "
+                        f"(must be finite and >= 0.0). Thermal propagation halted."
+                    ),
+                    field_name="loading_ratio_pu",
+                    timestamp=ts_k,
+                )
+                step_issues.append(inv_load_issue)
+                all_issues.append(inv_load_issue)
+                loading_quality = MeasurementQuality.BAD
             else:
-                k_loading = 0.0
+                k_loading = float(load_meas.value)
+                loading_valid = True
+                loading_quality = load_meas.quality
+                if loading_quality == MeasurementQuality.SUSPECT:
+                    batch_has_suspect = True
 
             # Forward interval geometry
             if k < n_samples - 1:
@@ -307,52 +427,188 @@ class ThermalCalculationEngine:
                 is_gap = False
                 is_chronology_break = False
 
-            # Check thermal state initialization at sample k
-            if k == 0:
-                # Initial step: check prior state
-                prior = input_data.initial_prior_thermal_state
-                if (
-                    prior is not None
-                    and prior.is_computed
-                    and prior.timestamp is not None
-                    and (ts_k - prior.timestamp).total_seconds() / 3600.0 <= tolerance_hours
-                    and prior.asset_id == input_data.asset_id
-                    and prior.top_oil_rise_k is not None
-                    and prior.top_oil_rise_k.value is not None
-                    and prior.hot_spot_rise_k is not None
-                    and prior.hot_spot_rise_k.value is not None
-                ):
-                    delta_oil_prev = float(prior.top_oil_rise_k.value)
-                    delta_hs_prev = float(prior.hot_spot_rise_k.value)
-                else:
-                    # No valid prior state!
+            # Check thermal state initialization at sample k (initial step OR immediately after a severed state)
+            if k == 0 or prev_step_severed:
+                if k == 0:
+                    # Initial step: strictly validate prior state (causality, finiteness, quality, evidence)
+                    prior = input_data.initial_prior_thermal_state
                     delta_oil_prev = None
                     delta_hs_prev = None
+                    prev_step_oil_quality = MeasurementQuality.GOOD
+                    prev_step_hs_quality = MeasurementQuality.GOOD
+                    prev_step_oil_evidence = EvidenceClassification.MODELED
+                    prev_step_hs_evidence = EvidenceClassification.MODELED
 
-                    # Direct measurements at k=0 can establish initial rise
-                    if has_oil_sensor and amb_meas is not None:
-                        delta_oil_prev = float(raw_oil) - amb_meas.value
-                    if has_hs_sensor and has_oil_sensor:
-                        delta_hs_prev = float(raw_hs) - float(raw_oil)
+                    if prior is not None:
+                        prior_valid = True
+                        prior_reject_reason: Optional[str] = None
+                        prior_reject_code = ERR_UNESTABLISHED_INITIAL_THERMAL_STATE
 
-                    # If hot-spot cannot be initialized from sensor or prior:
-                    if delta_hs_prev is None and not has_hs_sensor:
-                        init_issue = ProcessingIssue(
-                            stage=STAGE_NAME,
-                            severity=IssueSeverity.CRITICAL,
-                            code=ERR_UNESTABLISHED_INITIAL_THERMAL_STATE,
-                            message=(
-                                "Initial winding hot-spot thermal state cannot be established at t0 without "
-                                "a valid contiguous prior state or direct winding sensor. Prohibiting assumed "
-                                "zero-rise or steady-state initialization."
-                            ),
-                            field_name="hot_spot_temp_c",
-                        )
-                        step_issues.append(init_issue)
-                        all_issues.append(init_issue)
+                        if not prior.is_computed:
+                            prior_valid = False
+                            prior_reject_reason = "prior state is not marked is_computed=True"
+                        elif prior.asset_id != input_data.asset_id:
+                            prior_valid = False
+                            prior_reject_code = ERR_ASSET_ID_MISMATCH
+                            prior_reject_reason = (
+                                f"prior state asset_id '{prior.asset_id}' does not match '{input_data.asset_id}'"
+                            )
+                        elif (
+                            prior.timestamp is None
+                            or prior.timestamp.tzinfo is None
+                            or prior.timestamp.tzinfo.utcoffset(prior.timestamp) is None
+                        ):
+                            prior_valid = False
+                            prior_reject_reason = "prior state timestamp is missing or timezone-naive"
+                        else:
+                            elapsed_hours = (ts_k - prior.timestamp).total_seconds() / 3600.0
+                            # Boundary policy: elapsed_hours == 0.0 (simultaneous boundary handoff) is accepted;
+                            # strictly future-dated priors (elapsed_hours < 0.0) are always rejected.
+                            if elapsed_hours < 0.0:
+                                prior_valid = False
+                                prior_reject_code = WARN_NON_MONOTONIC_TIMESTAMPS
+                                prior_reject_reason = (
+                                    f"prior state timestamp {prior.timestamp.isoformat()} is in the future "
+                                    f"relative to t0 {ts_k.isoformat()} (elapsed={elapsed_hours:.3f} h < 0)"
+                                )
+                            elif elapsed_hours > tolerance_hours:
+                                prior_valid = False
+                                prior_reject_reason = (
+                                    f"prior state timestamp {prior.timestamp.isoformat()} exceeds continuity "
+                                    f"tolerance ({elapsed_hours:.3f} h > {tolerance_hours:.3f} h)"
+                                )
 
-            is_quarantined = (not has_hs_sensor and delta_hs_prev is None)
+                        # Validate optional absolute temperature fields on prior for non-finite / unusable values
+                        if prior_valid:
+                            for abs_label, abs_m in (
+                                ("top_oil_temp_c", prior.top_oil_temp_c),
+                                ("hot_spot_temp_c", prior.hot_spot_temp_c),
+                            ):
+                                if abs_m is not None:
+                                    if (
+                                        abs_m.value is None
+                                        or isinstance(abs_m.value, bool)
+                                        or not isinstance(abs_m.value, (int, float))
+                                        or not math.isfinite(abs_m.value)
+                                    ):
+                                        prior_valid = False
+                                        prior_reject_reason = f"prior '{abs_label}' has non-finite or invalid value {abs_m.value!r}"
+                                        break
+                                    if (
+                                        abs_m.quality in _unusable_loading_qualities
+                                        or abs_m.evidence == EvidenceClassification.UNKNOWN
+                                    ):
+                                        prior_valid = False
+                                        prior_reject_reason = (
+                                            f"prior '{abs_label}' has unusable quality={abs_m.quality.value}, "
+                                            f"evidence={abs_m.evidence.value}"
+                                        )
+                                        break
 
+                        # Validate mandatory rise fields on prior (finiteness, bool, quality, evidence)
+                        if prior_valid:
+                            for rise_label, rise_m in (
+                                ("top_oil_rise_k", prior.top_oil_rise_k),
+                                ("hot_spot_rise_k", prior.hot_spot_rise_k),
+                            ):
+                                if rise_m is None or rise_m.value is None:
+                                    prior_valid = False
+                                    prior_reject_reason = f"prior '{rise_label}' is missing"
+                                    break
+                                if (
+                                    isinstance(rise_m.value, bool)
+                                    or not isinstance(rise_m.value, (int, float))
+                                    or not math.isfinite(rise_m.value)
+                                ):
+                                    prior_valid = False
+                                    prior_reject_reason = f"prior '{rise_label}' has non-finite or invalid value {rise_m.value!r}"
+                                    break
+                                if (
+                                    rise_m.quality in _unusable_loading_qualities
+                                    or rise_m.evidence == EvidenceClassification.UNKNOWN
+                                ):
+                                    prior_valid = False
+                                    prior_reject_reason = (
+                                        f"prior '{rise_label}' has unusable quality={rise_m.quality.value}, "
+                                        f"evidence={rise_m.evidence.value}"
+                                    )
+                                    break
+
+                        if prior_valid:
+                            delta_oil_prev = float(prior.top_oil_rise_k.value)
+                            delta_hs_prev = float(prior.hot_spot_rise_k.value)
+                            prev_step_oil_quality = prior.top_oil_rise_k.quality
+                            prev_step_hs_quality = prior.hot_spot_rise_k.quality
+                            prev_step_oil_evidence = _modeled_output_evidence(prior.top_oil_rise_k.evidence)
+                            prev_step_hs_evidence = _modeled_output_evidence(prior.hot_spot_rise_k.evidence)
+                            if prior.top_oil_temp_c is not None:
+                                prev_step_oil_quality = _worst_quality(
+                                    prev_step_oil_quality, prior.top_oil_temp_c.quality
+                                )
+                                prev_step_oil_evidence = _worst_evidence(
+                                    prev_step_oil_evidence,
+                                    _modeled_output_evidence(prior.top_oil_temp_c.evidence),
+                                )
+                            if prior.hot_spot_temp_c is not None:
+                                prev_step_hs_quality = _worst_quality(
+                                    prev_step_hs_quality, prior.hot_spot_temp_c.quality
+                                )
+                                prev_step_hs_evidence = _worst_evidence(
+                                    prev_step_hs_evidence,
+                                    _modeled_output_evidence(prior.hot_spot_temp_c.evidence),
+                                )
+                            if (
+                                prev_step_oil_quality == MeasurementQuality.SUSPECT
+                                or prev_step_hs_quality == MeasurementQuality.SUSPECT
+                            ):
+                                batch_has_suspect = True
+                        else:
+                            rej_issue = ProcessingIssue(
+                                stage=STAGE_NAME,
+                                severity=IssueSeverity.CRITICAL,
+                                code=prior_reject_code,
+                                message=f"Initial prior thermal state rejected: {prior_reject_reason}.",
+                                field_name="initial_prior_thermal_state",
+                                timestamp=ts_k,
+                            )
+                            step_issues.append(rej_issue)
+                            all_issues.append(rej_issue)
+                else:
+                    # Post-gap/post-missing-load recovery: state was severed; re-init only from direct sensors
+                    delta_oil_prev = None
+                    delta_hs_prev = None
+                    prev_step_oil_quality = MeasurementQuality.GOOD
+                    prev_step_hs_quality = MeasurementQuality.GOOD
+                    prev_step_oil_evidence = EvidenceClassification.MODELED
+                    prev_step_hs_evidence = EvidenceClassification.MODELED
+
+                # Direct measurements at k=0 or post-gap recovery can establish thermal rise
+                if delta_oil_prev is None and has_oil_sensor and amb_meas is not None:
+                    delta_oil_prev = float(raw_oil) - amb_meas.value
+                    prev_step_oil_quality = MeasurementQuality.GOOD
+                    prev_step_oil_evidence = EvidenceClassification.MODELED
+                if delta_hs_prev is None and has_hs_sensor and has_oil_sensor:
+                    delta_hs_prev = float(raw_hs) - float(raw_oil)
+                    prev_step_hs_quality = MeasurementQuality.GOOD
+                    prev_step_hs_evidence = EvidenceClassification.MODELED
+
+                # If hot-spot cannot be initialized from sensor or valid prior state, quarantine explicitly
+                if delta_hs_prev is None and not has_hs_sensor:
+                    context = "at t0" if k == 0 else f"at post-gap step {ts_k.isoformat()}"
+                    init_issue = ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code=ERR_UNESTABLISHED_INITIAL_THERMAL_STATE,
+                        message=(
+                            f"Initial winding hot-spot thermal state cannot be established {context} without "
+                            f"a valid contiguous prior state or direct winding sensor. Prohibiting assumed "
+                            f"zero-rise or steady-state initialization."
+                        ),
+                        field_name="hot_spot_temp_c",
+                        timestamp=ts_k,
+                    )
+                    step_issues.append(init_issue)
+                    all_issues.append(init_issue)
 
             # ------------------------------------------------------------------
             # 3.1 Top-Oil Temperature and Rise Resolution
@@ -380,19 +636,20 @@ class ThermalCalculationEngine:
                 else:
                     top_oil_rise = None
             elif delta_oil_prev is not None and parameters_valid and amb_meas is not None:
-                # Modeled top-oil state
+                # Modeled/inferred top-oil state (propagates prior evidence and quality conservatively)
+                oil_ev = _modeled_output_evidence(prev_step_oil_evidence)
                 top_oil_rise = Measurement(
                     value=delta_oil_prev,
                     unit="K",
-                    evidence=EvidenceClassification.MODELED,
-                    quality=MeasurementQuality.GOOD,
+                    evidence=oil_ev,
+                    quality=prev_step_oil_quality,
                     timestamp=ts_k,
                 )
                 top_oil_temp = Measurement(
                     value=amb_meas.value + delta_oil_prev,
                     unit="°C",
-                    evidence=EvidenceClassification.MODELED,
-                    quality=MeasurementQuality.GOOD,
+                    evidence=oil_ev,
+                    quality=prev_step_oil_quality,
                     timestamp=ts_k,
                 )
             else:
@@ -415,11 +672,17 @@ class ThermalCalculationEngine:
                 )
                 if top_oil_temp is not None:
                     hs_gradient = float(raw_hs) - top_oil_temp.value
+                    # Never upgrade MODELED/INFERRED top-oil into CALCULATED/MODELED gradient
+                    grad_evidence = (
+                        EvidenceClassification.CALCULATED
+                        if top_oil_temp.evidence == EvidenceClassification.MEASURED
+                        else _modeled_output_evidence(top_oil_temp.evidence)
+                    )
                     hot_spot_rise = Measurement(
                         value=hs_gradient,
                         unit="K",
-                        evidence=EvidenceClassification.CALCULATED,
-                        quality=MeasurementQuality.GOOD,
+                        evidence=grad_evidence,
+                        quality=top_oil_temp.quality,
                         timestamp=ts_k,
                     )
                     # Check physical sensor inversion
@@ -433,30 +696,35 @@ class ThermalCalculationEngine:
                                 f"top-oil temperature ({top_oil_temp.value:.2f}°C). Preserving raw sensor reading."
                             ),
                             field_name="hot_spot_temp_c",
+                            timestamp=ts_k,
                         )
                         step_issues.append(inv_issue)
                         all_issues.append(inv_issue)
                 else:
                     hot_spot_rise = None
             elif delta_hs_prev is not None and parameters_valid and top_oil_temp is not None:
-                # Modeled hot-spot state
+                # Modeled/inferred hot-spot state (conservative worst quality and evidence)
+                hs_q = _worst_quality(prev_step_hs_quality, top_oil_temp.quality)
+                hs_ev = _modeled_output_evidence(_worst_evidence(prev_step_hs_evidence, top_oil_temp.evidence))
                 hot_spot_rise = Measurement(
                     value=delta_hs_prev,
                     unit="K",
-                    evidence=EvidenceClassification.MODELED,
-                    quality=MeasurementQuality.GOOD,
+                    evidence=hs_ev,
+                    quality=hs_q,
                     timestamp=ts_k,
                 )
                 hot_spot_temp = Measurement(
                     value=top_oil_temp.value + delta_hs_prev,
                     unit="°C",
-                    evidence=EvidenceClassification.MODELED,
-                    quality=MeasurementQuality.GOOD,
+                    evidence=hs_ev,
+                    quality=hs_q,
                     timestamp=ts_k,
                 )
             else:
                 hot_spot_temp = None
                 hot_spot_rise = None
+
+            is_quarantined = hot_spot_temp is None
 
             # ------------------------------------------------------------------
             # 3.3 Independent Degradation Rates (F_AA and V)
@@ -470,11 +738,13 @@ class ThermalCalculationEngine:
                 # Evidence propagation:
                 # MEASURED hot spot -> CALCULATED aging rate
                 # MODELED hot spot  -> MODELED aging rate
+                # INFERRED hot spot -> INFERRED aging rate (never upgraded)
                 rate_evidence = (
                     EvidenceClassification.CALCULATED
                     if hot_spot_temp.evidence == EvidenceClassification.MEASURED
-                    else EvidenceClassification.MODELED
+                    else _modeled_output_evidence(hot_spot_temp.evidence)
                 )
+                rate_quality = hot_spot_temp.quality
 
                 # IEEE F_AA
                 faa_val, faa_err, faa_ref_t = calculate_ieee_aging_acceleration_factor(
@@ -490,7 +760,7 @@ class ThermalCalculationEngine:
                         value=faa_val,
                         unit="",
                         evidence=rate_evidence,
-                        quality=MeasurementQuality.GOOD,
+                        quality=rate_quality,
                         timestamp=ts_k,
                     )
 
@@ -508,7 +778,7 @@ class ThermalCalculationEngine:
                         value=v_val,
                         unit="",
                         evidence=rate_evidence,
-                        quality=MeasurementQuality.GOOD,
+                        quality=rate_quality,
                         timestamp=ts_k,
                     )
 
@@ -517,10 +787,11 @@ class ThermalCalculationEngine:
             # ------------------------------------------------------------------
             interval_lol_meas: Optional[Measurement[float]] = None
             ts_end = timestamps[k + 1] if k < n_samples - 1 else ts_k
+            step_continuity_break = (is_gap or is_chronology_break or not loading_valid)
 
             if k < n_samples - 1:
-                # Forward interval [t_k, t_{k+1})
-                if aging_standard_valid and not is_gap and not is_chronology_break:
+                # Forward interval [t_k, t_{k+1}) requires valid aging standard, continuous chronology, and valid loading
+                if aging_standard_valid and not step_continuity_break:
                     selected_rate = faa_meas if aging_standard == AgingStandardPreference.IEEE else v_meas
                     if selected_rate is not None and selected_rate.value is not None:
                         lol_increment = selected_rate.value * dt_k_hours
@@ -528,7 +799,7 @@ class ThermalCalculationEngine:
                             value=lol_increment,
                             unit="h",
                             evidence=selected_rate.evidence,
-                            quality=MeasurementQuality.GOOD,
+                            quality=selected_rate.quality,
                             timestamp=ts_k,
                         )
                     else:
@@ -536,25 +807,30 @@ class ThermalCalculationEngine:
                 else:
                     has_incomplete_interval = True
             else:
-                # Final sample: contributes zero duration
-                interval_lol_meas = Measurement(
-                    value=0.0,
-                    unit="h",
-                    evidence=(
-                        faa_meas.evidence
-                        if aging_standard == AgingStandardPreference.IEEE and faa_meas
-                        else (v_meas.evidence if v_meas else EvidenceClassification.UNKNOWN)
-                    ),
-                    quality=MeasurementQuality.GOOD,
-                    timestamp=ts_k,
-                )
+                # Final sample: contributes zero duration only when loading/standard/hot-spot are valid;
+                # missing or invalid loading marks integration incomplete without fabricating 0.0 h GOOD aging.
+                if not loading_valid:
+                    has_incomplete_interval = True
+                    interval_lol_meas = None
+                elif not aging_standard_valid or hot_spot_temp is None:
+                    has_incomplete_interval = True
+                    interval_lol_meas = None
+                else:
+                    last_rate = faa_meas if aging_standard == AgingStandardPreference.IEEE else v_meas
+                    interval_lol_meas = Measurement(
+                        value=0.0,
+                        unit="h",
+                        evidence=(last_rate.evidence if last_rate else EvidenceClassification.UNKNOWN),
+                        quality=(last_rate.quality if last_rate else MeasurementQuality.GOOD),
+                        timestamp=ts_k,
+                    )
 
             forward_result = ThermalIntervalResult(
                 timestamp_start=ts_k,
                 timestamp_end=ts_end,
                 duration_hours=dt_k_hours,
                 equivalent_aging_hours=interval_lol_meas,
-                is_continuity_break=(is_gap or is_chronology_break),
+                is_continuity_break=step_continuity_break,
                 is_quarantined=is_quarantined,
             )
 
@@ -562,8 +838,8 @@ class ThermalCalculationEngine:
             # 3.5 State Propagation for Next Step k+1
             # ------------------------------------------------------------------
             if k < n_samples - 1:
-                if not is_gap and not is_chronology_break and parameters_valid:
-                    # Evaluate ultimate rises under loading k_loading
+                if not step_continuity_break and parameters_valid and loading_valid and k_loading is not None:
+                    # Evaluate ultimate rises under verified loading k_loading
                     if model_standard == ThermalModelStandard.IEEE:
                         oil_u = calculate_ieee_ultimate_top_oil_rise(
                             k_loading,
@@ -604,8 +880,21 @@ class ThermalCalculationEngine:
                             dt_k_hours,
                             parameters.time_constant_oil_hours.value,
                         )
+                        prev_step_oil_quality = (
+                            MeasurementQuality.SUSPECT
+                            if (loading_quality == MeasurementQuality.SUSPECT or (top_oil_rise and top_oil_rise.quality == MeasurementQuality.SUSPECT))
+                            else MeasurementQuality.GOOD
+                        )
+                        prev_step_oil_evidence = _modeled_output_evidence(
+                            _worst_evidence(
+                                top_oil_rise.evidence if top_oil_rise else prev_step_oil_evidence,
+                                load_meas.evidence,
+                            )
+                        )
                     else:
                         delta_oil_prev = None
+                        prev_step_oil_quality = MeasurementQuality.GOOD
+                        prev_step_oil_evidence = EvidenceClassification.MODELED
 
                     if cur_hs_rise is not None:
                         delta_hs_prev = solve_exponential_recurrence(
@@ -614,12 +903,32 @@ class ThermalCalculationEngine:
                             dt_k_hours,
                             parameters.time_constant_winding_hours.value,
                         )
+                        prev_step_hs_quality = (
+                            MeasurementQuality.SUSPECT
+                            if (loading_quality == MeasurementQuality.SUSPECT or (hot_spot_rise and hot_spot_rise.quality == MeasurementQuality.SUSPECT))
+                            else MeasurementQuality.GOOD
+                        )
+                        prev_step_hs_evidence = _modeled_output_evidence(
+                            _worst_evidence(
+                                hot_spot_rise.evidence if hot_spot_rise else prev_step_hs_evidence,
+                                load_meas.evidence,
+                            )
+                        )
                     else:
                         delta_hs_prev = None
+                        prev_step_hs_quality = MeasurementQuality.GOOD
+                        prev_step_hs_evidence = EvidenceClassification.MODELED
+
+                    prev_step_severed = False
                 else:
-                    # Continuity gap, chronology break, or unvalidated parameters severs state
+                    # Continuity gap, chronology break, missing/invalid loading, or unvalidated parameters severs state
                     delta_oil_prev = None
                     delta_hs_prev = None
+                    prev_step_oil_quality = MeasurementQuality.GOOD
+                    prev_step_hs_quality = MeasurementQuality.GOOD
+                    prev_step_oil_evidence = EvidenceClassification.MODELED
+                    prev_step_hs_evidence = EvidenceClassification.MODELED
+                    prev_step_severed = True
 
             # Calculation provenance record
             provenance: Dict[str, Any] = {
@@ -664,7 +973,7 @@ class ThermalCalculationEngine:
                 insulation_system=input_data.insulation_system,
                 faa_reference_temperature_c=faa_ref_t,
                 v_reference_temperature_c=v_ref_t,
-                is_continuity_break=(is_gap or is_chronology_break),
+                is_continuity_break=step_continuity_break,
                 is_thermal_quarantined=is_quarantined,
                 issues=step_issues,
                 calculation_provenance=provenance,
@@ -700,37 +1009,47 @@ class ThermalCalculationEngine:
             for sr in step_results:
                 sr.issues.append(inc_issue)
         else:
-            # Sum up valid intervals
+            # Sum up valid intervals (propagating worst quality conservatively)
             total_eq_hours = 0.0
             cum_evidence = EvidenceClassification.CALCULATED
+            cum_quality = MeasurementQuality.SUSPECT if batch_has_suspect else MeasurementQuality.GOOD
             for sr in step_results:
                 if (
                     sr.forward_interval_result
                     and sr.forward_interval_result.equivalent_aging_hours
                     and sr.forward_interval_result.equivalent_aging_hours.value is not None
                 ):
-                    total_eq_hours += sr.forward_interval_result.equivalent_aging_hours.value
-                    if sr.forward_interval_result.equivalent_aging_hours.evidence == EvidenceClassification.MODELED:
-                        cum_evidence = EvidenceClassification.MODELED
+                    eq_m = sr.forward_interval_result.equivalent_aging_hours
+                    total_eq_hours += eq_m.value
+                    cum_evidence = _worst_evidence(cum_evidence, eq_m.evidence)
+                    if eq_m.quality == MeasurementQuality.SUSPECT:
+                        cum_quality = MeasurementQuality.SUSPECT
 
             cum_lol_meas = Measurement(
                 value=total_eq_hours,
                 unit="h",
                 evidence=cum_evidence,
-                quality=MeasurementQuality.GOOD,
+                quality=cum_quality,
                 timestamp=timestamps[-1],
             )
 
             # Normalization against validated reference life
             if parameters is not None and parameters.reference_life_hours is not None:
-                if parameters.reference_life_hours.is_approved_for_high_consequence():
-                    ref_life_val = float(parameters.reference_life_hours.value)
+                ref_p = parameters.reference_life_hours
+                if (
+                    ref_p.is_approved_for_high_consequence()
+                    and ref_p.applicable_asset_id == input_data.asset_id
+                    and not isinstance(ref_p.value, bool)
+                    and math.isfinite(ref_p.value)
+                    and ref_p.value > 0.0
+                ):
+                    ref_life_val = float(ref_p.value)
                     pct_val = (total_eq_hours / ref_life_val) * 100.0
                     lol_percent_meas = Measurement(
                         value=pct_val,
                         unit="%",
                         evidence=cum_evidence,
-                        quality=MeasurementQuality.GOOD,
+                        quality=cum_quality,
                         timestamp=timestamps[-1],
                     )
                 else:

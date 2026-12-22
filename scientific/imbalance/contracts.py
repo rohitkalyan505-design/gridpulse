@@ -132,14 +132,16 @@ class PhaseQuantity:
 
     @property
     def is_phasor(self) -> bool:
-        """True if both valid magnitude and valid angle exist."""
+        """True if both valid finite numeric magnitude and valid finite numeric angle exist."""
         return (
             self.magnitude is not None
             and self.magnitude.value is not None
+            and not isinstance(self.magnitude.value, bool)
             and math.isfinite(self.magnitude.value)
             and self.magnitude.value >= 0.0
             and self.angle_deg is not None
             and self.angle_deg.value is not None
+            and not isinstance(self.angle_deg.value, bool)
             and math.isfinite(self.angle_deg.value)
         )
 
@@ -153,12 +155,37 @@ class PhaseQuantity:
 
     @property
     def quality(self) -> MeasurementQuality:
-        if self.angle_deg is not None and self.angle_deg.quality == MeasurementQuality.SUSPECT:
-            return MeasurementQuality.SUSPECT
+        rank = {
+            MeasurementQuality.GOOD: 0,
+            MeasurementQuality.SUSPECT: 1,
+            MeasurementQuality.MISSING: 2,
+            MeasurementQuality.CALIBRATION_EXPIRED: 3,
+            MeasurementQuality.OUT_OF_RANGE: 4,
+            MeasurementQuality.BAD: 5,
+        }
+        if self.angle_deg is not None:
+            return (
+                self.angle_deg.quality
+                if rank.get(self.angle_deg.quality, 0) > rank.get(self.magnitude.quality, 0)
+                else self.magnitude.quality
+            )
         return self.magnitude.quality
 
     @property
     def evidence(self) -> EvidenceClassification:
+        if self.angle_deg is not None:
+            order = {
+                EvidenceClassification.MEASURED: 0,
+                EvidenceClassification.CALCULATED: 1,
+                EvidenceClassification.MODELED: 2,
+                EvidenceClassification.INFERRED: 3,
+                EvidenceClassification.UNKNOWN: 4,
+            }
+            return (
+                self.angle_deg.evidence
+                if order.get(self.angle_deg.evidence, 0) > order.get(self.magnitude.evidence, 0)
+                else self.magnitude.evidence
+            )
         return self.magnitude.evidence
 
     def to_complex_phasor(self) -> Optional[ComplexPhasor]:
@@ -333,7 +360,8 @@ class ParameterWithProvenance:
     def is_approved_for_provenance(self) -> bool:
         """
         Returns True only if the parameter originates from an approved verified source.
-        ENGINEERING_ASSUMPTION and UNKNOWN are strictly rejected.
+        ENGINEERING_ASSUMPTION, UNKNOWN, and NAMEPLATE (unsuitable for loss parameters)
+        are strictly rejected.
         """
         src = (
             self.source_class.value
@@ -344,7 +372,6 @@ class ParameterWithProvenance:
             ParameterSourceClass.FACTORY_TEST.value,
             ParameterSourceClass.MANUFACTURER_DOCUMENT.value,
             ParameterSourceClass.ASSET_VERIFIED.value,
-            "NAMEPLATE",
         }
 
 

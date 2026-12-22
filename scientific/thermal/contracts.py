@@ -14,6 +14,7 @@ Enforces:
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import math
 from typing import Any, Dict, List, Optional, Union
 
 from scientific.contracts.asset import TransformerAssetSpec
@@ -27,6 +28,7 @@ from scientific.contracts.enums import (
     ThermalModelStandard,
 )
 from scientific.contracts.issues import (
+    ERR_ASSET_ID_MISMATCH,
     ERR_INVALID_EXPONENT_RANGE,
     ERR_INVALID_PARAMETER_VALUE,
     ERR_UNVALIDATED_THERMAL_PARAMETERS,
@@ -90,10 +92,11 @@ class ThermalModelParameters:
         self,
         model_standard: ThermalModelStandard,
         stage: str = "thermal_parameter_validation",
+        expected_asset_id: Optional[str] = None,
     ) -> List[ProcessingIssue]:
         """
-        Validates all mandatory thermal parameters against high-consequence requirements
-        and model-specific engineering formulations.
+        Validates all mandatory thermal parameters against high-consequence requirements,
+        asset association, finite numerical domains, and model-specific formulations.
         """
         issues: List[ProcessingIssue] = []
 
@@ -141,8 +144,37 @@ class ThermalModelParameters:
             else:
                 mandatory_params.append(self.rated_hot_spot_rise_k)
 
-        # Check source class and positive value for all required parameters
+        # Check asset association, source class, finiteness, and positive value for all required parameters
         for p in mandatory_params:
+            if expected_asset_id is not None:
+                if not p.applicable_asset_id or not p.applicable_asset_id.strip():
+                    issues.append(
+                        ProcessingIssue(
+                            stage=stage,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_ASSET_ID_MISMATCH,
+                            message=(
+                                f"Thermal parameter '{p.parameter_name}' is missing 'applicable_asset_id'. "
+                                f"Expected '{expected_asset_id}'."
+                            ),
+                            field_name=p.parameter_name,
+                        )
+                    )
+                elif p.applicable_asset_id != expected_asset_id:
+                    issues.append(
+                        ProcessingIssue(
+                            stage=stage,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_ASSET_ID_MISMATCH,
+                            message=(
+                                f"Thermal parameter '{p.parameter_name}' belongs to asset "
+                                f"'{p.applicable_asset_id}', which does not match target asset "
+                                f"'{expected_asset_id}'."
+                            ),
+                            field_name=p.parameter_name,
+                        )
+                    )
+
             if not p.is_approved_for_high_consequence():
                 issues.append(
                     ProcessingIssue(
@@ -157,7 +189,17 @@ class ThermalModelParameters:
                         field_name=p.parameter_name,
                     )
                 )
-            if p.value <= 0.0:
+            if isinstance(p.value, bool) or not isinstance(p.value, (int, float)) or not math.isfinite(p.value):
+                issues.append(
+                    ProcessingIssue(
+                        stage=stage,
+                        severity=IssueSeverity.CRITICAL,
+                        code=ERR_INVALID_PARAMETER_VALUE,
+                        message=f"Thermal parameter '{p.parameter_name}' must be a finite numeric value (got {p.value!r}).",
+                        field_name=p.parameter_name,
+                    )
+                )
+            elif p.value <= 0.0:
                 issues.append(
                     ProcessingIssue(
                         stage=stage,
@@ -168,63 +210,110 @@ class ThermalModelParameters:
                     )
                 )
 
-        # Validate standard-specific exponent ranges
-        if model_standard == ThermalModelStandard.IEEE:
-            # IEEE winding exponent y_ieee in K^(2y): typical 0.8, valid range [0.5, 1.2]
-            if not (0.5 <= self.winding_exponent_y.value <= 1.2):
-                issues.append(
-                    ProcessingIssue(
-                        stage=stage,
-                        severity=IssueSeverity.CRITICAL,
-                        code=ERR_INVALID_EXPONENT_RANGE,
-                        message=(
-                            f"IEEE winding exponent y={self.winding_exponent_y.value} is outside valid "
-                            f"range [0.5, 1.2] (applicable to K^(2y)). Verify parameter mapping."
-                        ),
-                        field_name="winding_exponent_y",
-                    )
+        # Physical domain constraint: winding thermal time constant must be strictly less than oil time constant
+        tau_w = self.time_constant_winding_hours.value
+        tau_o = self.time_constant_oil_hours.value
+        if (
+            not isinstance(tau_w, bool)
+            and not isinstance(tau_o, bool)
+            and math.isfinite(tau_w)
+            and math.isfinite(tau_o)
+            and tau_w > 0.0
+            and tau_o > 0.0
+            and tau_w >= tau_o
+        ):
+            issues.append(
+                ProcessingIssue(
+                    stage=stage,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_INVALID_PARAMETER_VALUE,
+                    message=(
+                        f"Winding time constant ({tau_w} h) must be strictly less than "
+                        f"top-oil time constant ({tau_o} h)."
+                    ),
+                    field_name="time_constant_winding_hours",
                 )
-        elif model_standard == ThermalModelStandard.IEC:
-            # IEC winding exponent y_iec in K^y: typical 1.3 - 1.6, valid range [1.0, 2.2]
-            if not (1.0 <= self.winding_exponent_y.value <= 2.2):
-                issues.append(
-                    ProcessingIssue(
-                        stage=stage,
-                        severity=IssueSeverity.CRITICAL,
-                        code=ERR_INVALID_EXPONENT_RANGE,
-                        message=(
-                            f"IEC winding exponent y={self.winding_exponent_y.value} is outside valid "
-                            f"range [1.0, 2.2] (applicable to K^y). Verify parameter mapping."
-                        ),
-                        field_name="winding_exponent_y",
+            )
+
+        # Validate standard-specific exponent ranges (skip if non-finite already reported)
+        y_val = self.winding_exponent_y.value
+        if not isinstance(y_val, bool) and isinstance(y_val, (int, float)) and math.isfinite(y_val):
+            if model_standard == ThermalModelStandard.IEEE:
+                # IEEE winding exponent y_ieee (standard symbol m) in K^(2y): typical 0.8, valid range [0.5, 1.2]
+                if not (0.5 <= y_val <= 1.2):
+                    issues.append(
+                        ProcessingIssue(
+                            stage=stage,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_INVALID_EXPONENT_RANGE,
+                            message=(
+                                f"IEEE winding exponent y={y_val} is outside valid "
+                                f"range [0.5, 1.2] (applicable to K^(2y)). Verify parameter mapping."
+                            ),
+                            field_name="winding_exponent_y",
+                        )
                     )
-                )
+            elif model_standard == ThermalModelStandard.IEC:
+                # IEC winding exponent y_iec in K^y: typical 1.3 - 1.6, valid range [1.0, 2.2]
+                if not (1.0 <= y_val <= 2.2):
+                    issues.append(
+                        ProcessingIssue(
+                            stage=stage,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_INVALID_EXPONENT_RANGE,
+                            message=(
+                                f"IEC winding exponent y={y_val} is outside valid "
+                                f"range [1.0, 2.2] (applicable to K^y). Verify parameter mapping."
+                            ),
+                            field_name="winding_exponent_y",
+                        )
+                    )
+
+        # Note (Founder Decision — Option A):
+        # Range enforcement for oil_exponent_x (previously [0.5, 1.2]) is deferred until
+        # a verified engineering reference is established. Safe numeric validation above
+        # already enforces numeric, non-bool, finite, and strictly positive (> 0.0) values.
 
         # Validate optional reference life if supplied
         if self.reference_life_hours is not None:
-            if not self.reference_life_hours.is_approved_for_high_consequence():
+            ref_p = self.reference_life_hours
+            if expected_asset_id is not None:
+                if not ref_p.applicable_asset_id or not ref_p.applicable_asset_id.strip() or ref_p.applicable_asset_id != expected_asset_id:
+                    issues.append(
+                        ProcessingIssue(
+                            stage=stage,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_ASSET_ID_MISMATCH,
+                            message=(
+                                f"Reference life parameter '{ref_p.parameter_name}' asset "
+                                f"'{ref_p.applicable_asset_id}' does not match target asset '{expected_asset_id}'."
+                            ),
+                            field_name="reference_life_hours",
+                        )
+                    )
+            if not ref_p.is_approved_for_high_consequence():
                 issues.append(
                     ProcessingIssue(
                         stage=stage,
                         severity=IssueSeverity.WARNING,
                         code=ERR_UNVALIDATED_THERMAL_PARAMETERS,
                         message=(
-                            f"Reference life parameter '{self.reference_life_hours.parameter_name}' "
-                            f"has unapproved source class '{self.reference_life_hours.source_class.value}'. "
+                            f"Reference life parameter '{ref_p.parameter_name}' "
+                            f"has unapproved source class '{ref_p.source_class.value}'. "
                             f"Loss-of-life percentage will remain UNKNOWN."
                         ),
                         field_name="reference_life_hours",
                     )
                 )
-            elif self.reference_life_hours.value <= 0.0:
+            elif isinstance(ref_p.value, bool) or not isinstance(ref_p.value, (int, float)) or not math.isfinite(ref_p.value) or ref_p.value <= 0.0:
                 issues.append(
                     ProcessingIssue(
                         stage=stage,
                         severity=IssueSeverity.CRITICAL,
                         code=ERR_INVALID_PARAMETER_VALUE,
                         message=(
-                            f"Reference life parameter value must be positive "
-                            f"(got {self.reference_life_hours.value})."
+                            f"Reference life parameter value must be finite and positive "
+                            f"(got {ref_p.value!r})."
                         ),
                         field_name="reference_life_hours",
                     )

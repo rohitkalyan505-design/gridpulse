@@ -54,6 +54,14 @@ class ValidatedTelemetryRecord:
     active_power_kw: Optional[Measurement[float]] = None
     reactive_power_kvar: Optional[Measurement[float]] = None
     power_factor: Optional[Measurement[float]] = None
+    # Explicit line-to-line voltages (never conflated with phase-to-neutral VOLTAGE_A/B/C)
+    voltage_ab: Optional[Measurement[float]] = None
+    voltage_bc: Optional[Measurement[float]] = None
+    voltage_ca: Optional[Measurement[float]] = None
+    # Optional metered aggregate channels preserved for traceability
+    voltage_avg: Optional[Measurement[float]] = None
+    current_avg: Optional[Measurement[float]] = None
+    apparent_power_kva: Optional[Measurement[float]] = None
 
     def __post_init__(self) -> None:
         if not self.asset_id or not self.asset_id.strip():

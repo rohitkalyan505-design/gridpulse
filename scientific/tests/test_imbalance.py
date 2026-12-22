@@ -868,7 +868,11 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
         self.assertFalse(res.is_derated)
 
     def test_f01_all_zero_currents_avoids_division_by_zero(self) -> None:
-        """All-zero currents (0 A, 0 A, 0 A): Mean 0 A, Max 0 A -> returns 1.0 pu without ZeroDivisionError."""
+        """
+        S-08 contract: All-zero currents (0 A, 0 A, 0 A) have indeterminate 0/0 conductor
+        throughput ratio -> return derating_factor_pu=None, status='UNKNOWN', is_derated=False,
+        and emit WARN_ZERO_MEAN_MAGNITUDE.
+        """
         tp_i = ThreePhaseQuantity.from_measurements(
             va=make_meas(0.0, "A", ts=self.ts),
             vb=make_meas(0.0, "A", ts=self.ts),
@@ -877,7 +881,7 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
             timestamp=self.ts,
         )
         i_imb, _ = calculate_phase_magnitude_imbalance(tp_i, "CURRENT")
-        res, _ = calculate_transformer_derating(
+        res, issues = calculate_transformer_derating(
             current_imbalance=i_imb,
             current_symmetrical=None,
             voltage_imbalance=None,
@@ -888,8 +892,10 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
             current_three_phase=tp_i,
         )
         self.assertIsNotNone(res)
-        self.assertAlmostEqual(res.derating_factor_pu.value, 1.0, places=5)
+        self.assertEqual(res.status, "UNKNOWN")
+        self.assertIsNone(res.derating_factor_pu)
         self.assertFalse(res.is_derated)
+        self.assertTrue(any(i.code == WARN_ZERO_MEAN_MAGNITUDE for i in issues))
 
     def test_f01_missing_or_non_finite_currents_quarantined(self) -> None:
         """Non-finite inputs are quarantined and cannot produce a derating recommendation."""
@@ -1202,6 +1208,125 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
         )
         self.assertIsNotNone(res.derating_factor_pu)
         self.assertEqual(res.derating_factor_pu.quality, MeasurementQuality.SUSPECT)
+
+
+class TestStage2ImbalanceHardening(unittest.TestCase):
+    """Stage 2 regression tests for S-06 (evidence/quality/phasor validation) and S-08 (zero-current derating)."""
+
+    def setUp(self) -> None:
+        self.ts = datetime(2026, 10, 13, 12, 0, 0, tzinfo=timezone.utc)
+        self.spec = make_spec("TX-01")
+
+    def test_s06_inferred_and_unknown_evidence_preserved(self) -> None:
+        tp_inf = ThreePhaseQuantity.from_measurements(
+            va=make_meas(230.0, "V", evidence=EvidenceClassification.INFERRED, ts=self.ts),
+            vb=make_meas(230.0, "V", evidence=EvidenceClassification.MEASURED, ts=self.ts),
+            vc=make_meas(230.0, "V", evidence=EvidenceClassification.MEASURED, ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        res_inf, _ = calculate_phase_magnitude_imbalance(tp_inf, "VOLTAGE")
+        self.assertEqual(res_inf.mean_magnitude.evidence, EvidenceClassification.INFERRED)
+
+        tp_unk = ThreePhaseQuantity.from_measurements(
+            va=make_meas(230.0, "V", evidence=EvidenceClassification.UNKNOWN, ts=self.ts),
+            vb=make_meas(230.0, "V", evidence=EvidenceClassification.MEASURED, ts=self.ts),
+            vc=make_meas(230.0, "V", evidence=EvidenceClassification.MEASURED, ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        res_unk, _ = calculate_phase_magnitude_imbalance(tp_unk, "VOLTAGE")
+        self.assertEqual(res_unk.mean_magnitude.evidence, EvidenceClassification.UNKNOWN)
+
+    def test_s06_unusable_qualities_rejected_never_upgraded(self) -> None:
+        for bad_q in (
+            MeasurementQuality.BAD,
+            MeasurementQuality.OUT_OF_RANGE,
+            MeasurementQuality.CALIBRATION_EXPIRED,
+        ):
+            tp = ThreePhaseQuantity.from_measurements(
+                va=make_meas(230.0, "V", quality=bad_q, ts=self.ts),
+                vb=make_meas(230.0, "V", quality=MeasurementQuality.GOOD, ts=self.ts),
+                vc=make_meas(230.0, "V", quality=MeasurementQuality.GOOD, ts=self.ts),
+                asset_id="TX-01",
+                timestamp=self.ts,
+            )
+            res, issues = calculate_phase_magnitude_imbalance(tp, "VOLTAGE")
+            self.assertIsNone(res, f"Expected None for quality {bad_q}")
+            self.assertTrue(len(issues) >= 1)
+
+    def test_s06_angle_unit_and_angle_timestamp_mismatch_rejected(self) -> None:
+        # Radians declared instead of degrees
+        tp_rad = ThreePhaseQuantity.from_phasors(
+            mag_a=make_meas(230.0, "V", ts=self.ts),
+            ang_a=make_meas(0.0, "radians", ts=self.ts),
+            mag_b=make_meas(230.0, "V", ts=self.ts),
+            ang_b=make_meas(-2.094, "radians", ts=self.ts),
+            mag_c=make_meas(230.0, "V", ts=self.ts),
+            ang_c=make_meas(2.094, "radians", ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        res_rad, issues_rad = calculate_symmetrical_components(tp_rad, "VOLTAGE")
+        self.assertIsNone(res_rad)
+        self.assertTrue(any(i.code == "ERR_UNSUPPORTED_ANGLE_UNIT" for i in issues_rad))
+
+        # Angle timestamp skewed from magnitude timestamp by 5s
+        ts_skew = self.ts + timedelta(seconds=5)
+        tp_skew = ThreePhaseQuantity.from_phasors(
+            mag_a=make_meas(230.0, "V", ts=self.ts),
+            ang_a=make_meas(0.0, "degrees", ts=ts_skew),
+            mag_b=make_meas(230.0, "V", ts=self.ts),
+            ang_b=make_meas(-120.0, "degrees", ts=self.ts),
+            mag_c=make_meas(230.0, "V", ts=self.ts),
+            ang_c=make_meas(120.0, "degrees", ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        res_skew, issues_skew = calculate_symmetrical_components(tp_skew, "VOLTAGE")
+        self.assertIsNone(res_skew)
+        self.assertTrue(any(i.code == ERR_MISMATCHED_PHASE_TIMESTAMPS for i in issues_skew))
+
+    def test_s06_nameplate_rejected_by_is_approved_for_provenance(self) -> None:
+        p_np = ParameterWithProvenance(
+            parameter_name="loss_ratio_r",
+            value=4.0,
+            unit="ratio",
+            source_class="NAMEPLATE",
+            reference_document="Nameplate",
+            is_verified=True,
+            applicable_asset_id="TX-01",
+        )
+        self.assertFalse(p_np.is_approved_for_provenance())
+
+    def test_s08_derating_rejects_inferred_upgrade_and_unusable_quality(self) -> None:
+        tp_inf = ThreePhaseQuantity.from_measurements(
+            va=make_meas(120.0, "A", evidence=EvidenceClassification.INFERRED, ts=self.ts),
+            vb=make_meas(90.0, "A", evidence=EvidenceClassification.MEASURED, ts=self.ts),
+            vc=make_meas(90.0, "A", evidence=EvidenceClassification.MEASURED, ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        i_imb, _ = calculate_phase_magnitude_imbalance(tp_inf, "CURRENT")
+        res_inf, _ = calculate_transformer_derating(
+            i_imb, None, None, None, self.spec, timestamp=self.ts, current_three_phase=tp_inf
+        )
+        self.assertEqual(res_inf.derating_factor_pu.evidence, EvidenceClassification.INFERRED)
+
+        # Unusable quality passed directly via current_three_phase
+        tp_bad = ThreePhaseQuantity.from_measurements(
+            va=make_meas(120.0, "A", quality=MeasurementQuality.CALIBRATION_EXPIRED, ts=self.ts),
+            vb=make_meas(90.0, "A", quality=MeasurementQuality.GOOD, ts=self.ts),
+            vc=make_meas(90.0, "A", quality=MeasurementQuality.GOOD, ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        res_bad, issues_bad = calculate_transformer_derating(
+            i_imb, None, None, None, self.spec, timestamp=self.ts, current_three_phase=tp_bad
+        )
+        self.assertEqual(res_bad.status, "UNKNOWN")
+        self.assertIsNone(res_bad.derating_factor_pu)
+        self.assertTrue(any(i.code == "ERR_CALIBRATION_EXPIRED" for i in issues_bad))
 
 
 if __name__ == "__main__":

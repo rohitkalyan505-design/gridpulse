@@ -47,6 +47,12 @@ KELVIN_OFFSET = 273.15
 # Standard-Specific Thermal Rise Formulations
 # ==============================================================================
 
+def _validate_positive_finite(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite numeric value (got {value!r}).")
+    return float(value)
+
+
 def calculate_ieee_ultimate_top_oil_rise(
     loading_pu: float,
     rated_top_oil_rise_k: float,
@@ -57,10 +63,16 @@ def calculate_ieee_ultimate_top_oil_rise(
     IEEE Std C57.91-2011 ultimate top-oil temperature rise over ambient.
     delta_theta_oil,u = delta_theta_oil,rated * ((K^2 * R + 1) / (R + 1))^x
     """
-    k = max(0.0, float(loading_pu))
-    r = float(loss_ratio_r)
+    k = _validate_positive_finite(loading_pu, "loading_pu")
+    if k < 0.0:
+        raise ValueError(f"loading_pu must be non-negative (got {loading_pu}).")
+    r = _validate_positive_finite(loss_ratio_r, "loss_ratio_r")
+    if r <= -1.0:
+        raise ValueError(f"loss_ratio_r must be > -1.0 (got {loss_ratio_r}).")
+    rise = _validate_positive_finite(rated_top_oil_rise_k, "rated_top_oil_rise_k")
+    exp_x = _validate_positive_finite(oil_exponent_x, "oil_exponent_x")
     loss_factor = (k * k * r + 1.0) / (r + 1.0)
-    return float(rated_top_oil_rise_k) * (loss_factor ** float(oil_exponent_x))
+    return rise * (loss_factor ** exp_x)
 
 
 def calculate_ieee_ultimate_hot_spot_rise(
@@ -72,11 +84,15 @@ def calculate_ieee_ultimate_hot_spot_rise(
     IEEE Std C57.91-2011 ultimate hot-spot temperature rise over top oil.
     delta_theta_hs,u = delta_theta_hs,rated * K^(2 * y_ieee)
     """
-    k = max(0.0, float(loading_pu))
+    k = _validate_positive_finite(loading_pu, "loading_pu")
+    if k < 0.0:
+        raise ValueError(f"loading_pu must be non-negative (got {loading_pu}).")
+    rise = _validate_positive_finite(rated_hot_spot_rise_k, "rated_hot_spot_rise_k")
+    exp_y = _validate_positive_finite(winding_exponent_y, "winding_exponent_y")
     if k == 0.0:
         return 0.0
-    exponent = 2.0 * float(winding_exponent_y)
-    return float(rated_hot_spot_rise_k) * (k ** exponent)
+    exponent = 2.0 * exp_y
+    return rise * (k ** exponent)
 
 
 def calculate_iec_ultimate_top_oil_rise(
@@ -89,10 +105,16 @@ def calculate_iec_ultimate_top_oil_rise(
     IEC 60076-7:2018 ultimate top-oil temperature rise over ambient.
     delta_theta_oil,u = delta_theta_oil,rated * ((1 + K^2 * R) / (1 + R))^x
     """
-    k = max(0.0, float(loading_pu))
-    r = float(loss_ratio_r)
+    k = _validate_positive_finite(loading_pu, "loading_pu")
+    if k < 0.0:
+        raise ValueError(f"loading_pu must be non-negative (got {loading_pu}).")
+    r = _validate_positive_finite(loss_ratio_r, "loss_ratio_r")
+    if r <= -1.0:
+        raise ValueError(f"loss_ratio_r must be > -1.0 (got {loss_ratio_r}).")
+    rise = _validate_positive_finite(rated_top_oil_rise_k, "rated_top_oil_rise_k")
+    exp_x = _validate_positive_finite(oil_exponent_x, "oil_exponent_x")
     loss_factor = (1.0 + k * k * r) / (1.0 + r)
-    return float(rated_top_oil_rise_k) * (loss_factor ** float(oil_exponent_x))
+    return rise * (loss_factor ** exp_x)
 
 
 def calculate_iec_ultimate_hot_spot_rise(
@@ -105,10 +127,14 @@ def calculate_iec_ultimate_hot_spot_rise(
     delta_theta_hs,u = (H * g_rated) * K^(y_iec) = delta_theta_hs,rated * K^(y_iec)
     Note: In IEC, exponent y_iec is applied directly to current ratio K.
     """
-    k = max(0.0, float(loading_pu))
+    k = _validate_positive_finite(loading_pu, "loading_pu")
+    if k < 0.0:
+        raise ValueError(f"loading_pu must be non-negative (got {loading_pu}).")
+    rise = _validate_positive_finite(rated_hot_spot_rise_k, "rated_hot_spot_rise_k")
+    exp_y = _validate_positive_finite(winding_exponent_y, "winding_exponent_y")
     if k == 0.0:
         return 0.0
-    return float(rated_hot_spot_rise_k) * (k ** float(winding_exponent_y))
+    return rise * (k ** exp_y)
 
 
 def solve_exponential_recurrence(
@@ -122,15 +148,19 @@ def solve_exponential_recurrence(
     under piecewise constant loading over interval delta_t:
     delta_theta(t + dt) = delta_theta(t) * exp(-dt / tau) + delta_theta_u * (1 - exp(-dt / tau))
     """
-    if duration_hours < 0.0:
+    prior = _validate_positive_finite(prior_rise_k, "prior_rise_k")
+    ultimate = _validate_positive_finite(ultimate_rise_k, "ultimate_rise_k")
+    dt = _validate_positive_finite(duration_hours, "duration_hours")
+    tau = _validate_positive_finite(time_constant_hours, "time_constant_hours")
+    if dt < 0.0:
         raise ValueError(f"duration_hours must be non-negative (got {duration_hours}).")
-    if time_constant_hours <= 0.0:
+    if tau <= 0.0:
         raise ValueError(f"time_constant_hours must be strictly positive (got {time_constant_hours}).")
-    if duration_hours == 0.0:
-        return float(prior_rise_k)
+    if dt == 0.0:
+        return prior
 
-    decay = math.exp(-duration_hours / time_constant_hours)
-    return float(prior_rise_k) * decay + float(ultimate_rise_k) * (1.0 - decay)
+    decay = math.exp(-dt / tau)
+    return prior * decay + ultimate * (1.0 - decay)
 
 
 # ==============================================================================

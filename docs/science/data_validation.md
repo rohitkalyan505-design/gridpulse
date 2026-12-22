@@ -54,18 +54,26 @@ Every incoming telemetry record must specify:
 
 The validator recognizes the following standardized measurement channels:
 
-| Measurement Type                      | Description                              | Allowed Engineering Units      |
-| :------------------------------------ | :--------------------------------------- | :----------------------------- |
-| `VOLTAGE_A`, `VOLTAGE_B`, `VOLTAGE_C` | RMS Phase Voltages                       | `V`, `kV`                      |
-| `VOLTAGE_AVG`                         | Three-Phase Average RMS Voltage          | `V`, `kV`                      |
-| `CURRENT_A`, `CURRENT_B`, `CURRENT_C` | RMS Phase Line Currents                  | `A`, `mA`, `kA`                |
-| `CURRENT_AVG`                         | Three-Phase Average RMS Current          | `A`, `mA`, `kA`                |
-| `ACTIVE_POWER`                        | Three-Phase or Single-Phase Active Power | `W`, `kW`, `MW`                |
-| `REACTIVE_POWER`                      | Reactive Power                           | `VAR`, `kVAR`, `MVAR`          |
-| `APPARENT_POWER`                      | Apparent Power                           | `VA`, `kVA`, `MVA`             |
-| `POWER_FACTOR`                        | Total or Phase Power Factor              | `ratio`, `pu`, `percent`, `""` |
-| `FREQUENCY`                           | System Operating Frequency               | `Hz`                           |
-| `AMBIENT_TEMPERATURE`                 | Local Ambient Temperature                | `degC`, `C`, `°C`              |
+| Measurement Type                         | Description                              | Allowed Engineering Units     |
+| :--------------------------------------- | :--------------------------------------- | :---------------------------- |
+| `VOLTAGE_A`, `VOLTAGE_B`, `VOLTAGE_C`    | RMS Phase-to-Neutral Voltages            | `V`, `kV`                     |
+| `VOLTAGE_AB`, `VOLTAGE_BC`, `VOLTAGE_CA` | RMS Line-to-Line Voltages                | `V`, `kV`                     |
+| `VOLTAGE_AVG`                            | Three-Phase Average RMS Voltage          | `V`, `kV`                     |
+| `CURRENT_A`, `CURRENT_B`, `CURRENT_C`    | RMS Phase Line Currents                  | `A`, `mA`, `kA`               |
+| `CURRENT_AVG`                            | Three-Phase Average RMS Current          | `A`, `mA`, `kA`               |
+| `ACTIVE_POWER`                           | Three-Phase or Single-Phase Active Power | `W`, `kW`, `MW`               |
+| `REACTIVE_POWER`                         | Reactive Power                           | `VAR`, `kVAR`, `MVAR`         |
+| `APPARENT_POWER`                         | Apparent Power                           | `VA`, `kVA`, `MVA`            |
+| `POWER_FACTOR`                           | Total or Phase Power Factor              | `ratio`, `pu`, `percent`, `%` |
+| `FREQUENCY`                              | System Operating Frequency               | `Hz`                          |
+| `AMBIENT_TEMPERATURE`                    | Local Ambient Temperature                | `degC`, `C`, `°C`             |
+
+_Stage 2 Hardening Notes (S-02, S-03, S-04)_:
+
+- All numeric values are explicitly normalized to canonical units (`V`, `A`, `kW`, `kVAR`, `kVA`, `ratio`, `Hz`, `degC`) before range and power-factor validation. Empty or missing units are rejected (`ERR_MISSING_UNIT`); units are never guessed from magnitude.
+- Line-to-line voltage tags (`v_ab`, `v_bc`, `v_ca`) map exclusively to `VOLTAGE_AB`, `VOLTAGE_BC`, `VOLTAGE_CA` and are never aliased to phase-to-neutral `VOLTAGE_A`, `VOLTAGE_B`, `VOLTAGE_C`. Mixed records emit `WARN_MIXED_VOLTAGE_SEMANTICS`.
+- `raw_status_flag` values use an explicit allow-listed mapping; unknown flags are tagged `SUSPECT` (`WARN_UNKNOWN_RAW_STATUS_FLAG`), and expired calibration maps to `CALIBRATION_EXPIRED` (`ERR_CALIBRATION_EXPIRED`, `evidence=UNKNOWN`).
+- `OUT_OF_RANGE` and `CALIBRATION_EXPIRED` records are tracked separately in `ValidationSummary` and never counted under `valid_records`. Missing aggregate channels (`VOLTAGE_AVG`, `CURRENT_AVG`, `APPARENT_POWER`) emit `INFO_MISSING_TELEMETRY`.
 
 ---
 

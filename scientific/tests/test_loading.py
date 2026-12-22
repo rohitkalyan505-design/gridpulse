@@ -629,5 +629,75 @@ class TestElectricalCalculationEngineIntegration(unittest.TestCase):
         self.assertTrue(batch_res.is_computed)
 
 
+class TestStage2LoadingPropagation(unittest.TestCase):
+    """Stage 2 regression tests for S-05 (evidence, quality, timestamps, and dropped issues)."""
+
+    def setUp(self):
+        self.asset = create_test_asset(rated_power_kva=500.0)
+        self.t0 = datetime(2026, 10, 2, 12, 0, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(seconds=300)
+        self.t2 = self.t1 + timedelta(seconds=300)
+
+    def test_s05_record_rejects_unusable_qualities_and_unknown_evidence(self):
+        for bad_q in (
+            MeasurementQuality.BAD,
+            MeasurementQuality.OUT_OF_RANGE,
+            MeasurementQuality.CALIBRATION_EXPIRED,
+            MeasurementQuality.MISSING,
+        ):
+            m = make_apparent_power_measurement(250.0, quality=bad_q, timestamp=self.t0)
+            res, issues = calculate_record_loading(m, self.asset)
+            self.assertIsNone(res, f"Expected None for quality {bad_q}")
+            self.assertTrue(len(issues) >= 1)
+
+        m_unk = Measurement(250.0, "kVA", EvidenceClassification.UNKNOWN, MeasurementQuality.GOOD, self.t0)
+        res_u, issues_u = calculate_record_loading(m_unk, self.asset)
+        self.assertIsNone(res_u)
+        self.assertTrue(len(issues_u) >= 1)
+
+    def test_s05_batch_preserves_suspect_quality_and_latest_timestamp(self):
+        # Peak is at t0 (400 kVA, GOOD); latest is at t1 (200 kVA, SUSPECT, MEASURED)
+        f0 = make_features_result(
+            make_apparent_power_measurement(400.0, quality=MeasurementQuality.GOOD, evidence=EvidenceClassification.MEASURED, timestamp=self.t0)
+        )
+        f1 = make_features_result(
+            make_apparent_power_measurement(200.0, quality=MeasurementQuality.SUSPECT, evidence=EvidenceClassification.MEASURED, timestamp=self.t1)
+        )
+        res, _ = calculate_batch_loading([f0, f1], self.asset)
+        # Latest timestamp must be t1 (NOT peak_ts t0)
+        self.assertEqual(res.loading_ratio_pu.timestamp, self.t1)
+        self.assertEqual(res.loading_ratio_pu.quality, MeasurementQuality.SUSPECT)
+        self.assertEqual(res.loading_percent.quality, MeasurementQuality.SUSPECT)
+        # Input evidence preserved on total_apparent_power_kva; derived loading is CALCULATED
+        self.assertEqual(res.total_apparent_power_kva.evidence, EvidenceClassification.MEASURED)
+        self.assertEqual(res.loading_ratio_pu.evidence, EvidenceClassification.CALCULATED)
+        # Peak keeps its own timestamp and quality
+        self.assertEqual(res.peak_loading_timestamp, self.t0)
+        self.assertEqual(res.peak_loading_ratio_pu.quality, MeasurementQuality.GOOD)
+
+    def test_s05_batch_preserves_missing_and_calibration_expired_issues(self):
+        f_missing = ElectricalFeaturesResult(is_computed=True, apparent_power_kva=None)
+        f_cal = make_features_result(
+            make_apparent_power_measurement(250.0, quality=MeasurementQuality.CALIBRATION_EXPIRED, timestamp=self.t1)
+        )
+        res, issues = calculate_batch_loading([f_missing, f_cal], self.asset)
+        self.assertFalse(res.is_computed)
+        self.assertIsNone(res.peak_loading_timestamp)
+        codes = {i.code for i in issues}
+        self.assertIn("ERR_INSUFFICIENT_TELEMETRY", codes)
+        self.assertIn("ERR_CALIBRATION_EXPIRED", codes)
+
+    def test_s05_batch_preserves_modeled_and_inferred_evidence(self):
+        f_mod = make_features_result(
+            make_apparent_power_measurement(250.0, evidence=EvidenceClassification.MODELED, timestamp=self.t0)
+        )
+        f_inf = make_features_result(
+            make_apparent_power_measurement(300.0, evidence=EvidenceClassification.INFERRED, timestamp=self.t1)
+        )
+        res, _ = calculate_batch_loading([f_mod, f_inf], self.asset)
+        self.assertEqual(res.loading_ratio_pu.evidence, EvidenceClassification.INFERRED)
+        self.assertEqual(res.time_weighted_average_loading_pu.evidence, EvidenceClassification.MODELED)
+
+
 if __name__ == "__main__":
     unittest.main()

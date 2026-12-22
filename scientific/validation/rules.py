@@ -13,7 +13,7 @@ All rules adhere strictly to Phase 2 principles:
 from dataclasses import dataclass, field
 from enum import Enum
 import math
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 
 class MeasurementType(str, Enum):
@@ -21,6 +21,9 @@ class MeasurementType(str, Enum):
     VOLTAGE_A = "VOLTAGE_A"
     VOLTAGE_B = "VOLTAGE_B"
     VOLTAGE_C = "VOLTAGE_C"
+    VOLTAGE_AB = "VOLTAGE_AB"
+    VOLTAGE_BC = "VOLTAGE_BC"
+    VOLTAGE_CA = "VOLTAGE_CA"
     VOLTAGE_AVG = "VOLTAGE_AVG"
     CURRENT_A = "CURRENT_A"
     CURRENT_B = "CURRENT_B"
@@ -36,22 +39,35 @@ class MeasurementType(str, Enum):
 
 # Standard alias mapping to resolve diverse SCADA/AMI meter tags into canonical MeasurementType
 CHANNEL_TAG_ALIASES: Dict[str, MeasurementType] = {
-    # Voltages
+    # Phase-to-neutral voltages (NEVER conflated with line-to-line)
     "v_a": MeasurementType.VOLTAGE_A,
     "va": MeasurementType.VOLTAGE_A,
     "voltage_a": MeasurementType.VOLTAGE_A,
     "v_an": MeasurementType.VOLTAGE_A,
-    "v_ab": MeasurementType.VOLTAGE_A,
+    "van": MeasurementType.VOLTAGE_A,
+    "voltage_an": MeasurementType.VOLTAGE_A,
     "v_b": MeasurementType.VOLTAGE_B,
     "vb": MeasurementType.VOLTAGE_B,
     "voltage_b": MeasurementType.VOLTAGE_B,
     "v_bn": MeasurementType.VOLTAGE_B,
-    "v_bc": MeasurementType.VOLTAGE_B,
+    "vbn": MeasurementType.VOLTAGE_B,
+    "voltage_bn": MeasurementType.VOLTAGE_B,
     "v_c": MeasurementType.VOLTAGE_C,
     "vc": MeasurementType.VOLTAGE_C,
     "voltage_c": MeasurementType.VOLTAGE_C,
     "v_cn": MeasurementType.VOLTAGE_C,
-    "v_ca": MeasurementType.VOLTAGE_C,
+    "vcn": MeasurementType.VOLTAGE_C,
+    "voltage_cn": MeasurementType.VOLTAGE_C,
+    # Line-to-line voltages (distinct semantics from phase-to-neutral)
+    "v_ab": MeasurementType.VOLTAGE_AB,
+    "vab": MeasurementType.VOLTAGE_AB,
+    "voltage_ab": MeasurementType.VOLTAGE_AB,
+    "v_bc": MeasurementType.VOLTAGE_BC,
+    "vbc": MeasurementType.VOLTAGE_BC,
+    "voltage_bc": MeasurementType.VOLTAGE_BC,
+    "v_ca": MeasurementType.VOLTAGE_CA,
+    "vca": MeasurementType.VOLTAGE_CA,
+    "voltage_ca": MeasurementType.VOLTAGE_CA,
     "v_avg": MeasurementType.VOLTAGE_AVG,
     "vavg": MeasurementType.VOLTAGE_AVG,
     "voltage_avg": MeasurementType.VOLTAGE_AVG,
@@ -98,11 +114,14 @@ CHANNEL_TAG_ALIASES: Dict[str, MeasurementType] = {
     "temp_ambient": MeasurementType.AMBIENT_TEMPERATURE,
 }
 
-# Permitted engineering units by measurement type
+# Permitted engineering units by measurement type (empty/ambiguous units rejected)
 ALLOWED_UNITS_BY_TYPE: Dict[MeasurementType, Set[str]] = {
     MeasurementType.VOLTAGE_A: {"V", "kV"},
     MeasurementType.VOLTAGE_B: {"V", "kV"},
     MeasurementType.VOLTAGE_C: {"V", "kV"},
+    MeasurementType.VOLTAGE_AB: {"V", "kV"},
+    MeasurementType.VOLTAGE_BC: {"V", "kV"},
+    MeasurementType.VOLTAGE_CA: {"V", "kV"},
     MeasurementType.VOLTAGE_AVG: {"V", "kV"},
     MeasurementType.CURRENT_A: {"A", "mA", "kA"},
     MeasurementType.CURRENT_B: {"A", "mA", "kA"},
@@ -111,10 +130,95 @@ ALLOWED_UNITS_BY_TYPE: Dict[MeasurementType, Set[str]] = {
     MeasurementType.ACTIVE_POWER: {"W", "kW", "MW"},
     MeasurementType.REACTIVE_POWER: {"VAR", "kVAR", "MVAR"},
     MeasurementType.APPARENT_POWER: {"VA", "kVA", "MVA"},
-    MeasurementType.POWER_FACTOR: {"ratio", "pu", "percent", ""},
+    MeasurementType.POWER_FACTOR: {"ratio", "pu", "percent", "%"},
     MeasurementType.FREQUENCY: {"Hz"},
     MeasurementType.AMBIENT_TEMPERATURE: {"degC", "C", "°C"},
 }
+
+# Explicit unit-to-canonical normalization factors: (scale_factor, canonical_unit)
+# Units are NEVER guessed from numerical magnitude.
+UNIT_NORMALIZATION_TO_CANONICAL: Dict[MeasurementType, Dict[str, Tuple[float, str]]] = {
+    MeasurementType.VOLTAGE_A: {"V": (1.0, "V"), "kV": (1000.0, "V")},
+    MeasurementType.VOLTAGE_B: {"V": (1.0, "V"), "kV": (1000.0, "V")},
+    MeasurementType.VOLTAGE_C: {"V": (1.0, "V"), "kV": (1000.0, "V")},
+    MeasurementType.VOLTAGE_AB: {"V": (1.0, "V"), "kV": (1000.0, "V")},
+    MeasurementType.VOLTAGE_BC: {"V": (1.0, "V"), "kV": (1000.0, "V")},
+    MeasurementType.VOLTAGE_CA: {"V": (1.0, "V"), "kV": (1000.0, "V")},
+    MeasurementType.VOLTAGE_AVG: {"V": (1.0, "V"), "kV": (1000.0, "V")},
+    MeasurementType.CURRENT_A: {"A": (1.0, "A"), "mA": (0.001, "A"), "kA": (1000.0, "A")},
+    MeasurementType.CURRENT_B: {"A": (1.0, "A"), "mA": (0.001, "A"), "kA": (1000.0, "A")},
+    MeasurementType.CURRENT_C: {"A": (1.0, "A"), "mA": (0.001, "A"), "kA": (1000.0, "A")},
+    MeasurementType.CURRENT_AVG: {"A": (1.0, "A"), "mA": (0.001, "A"), "kA": (1000.0, "A")},
+    MeasurementType.ACTIVE_POWER: {"W": (0.001, "kW"), "kW": (1.0, "kW"), "MW": (1000.0, "kW")},
+    MeasurementType.REACTIVE_POWER: {"VAR": (0.001, "kVAR"), "kVAR": (1.0, "kVAR"), "MVAR": (1000.0, "kVAR")},
+    MeasurementType.APPARENT_POWER: {"VA": (0.001, "kVA"), "kVA": (1.0, "kVA"), "MVA": (1000.0, "kVA")},
+    MeasurementType.POWER_FACTOR: {"ratio": (1.0, "ratio"), "pu": (1.0, "ratio"), "percent": (0.01, "ratio"), "%": (0.01, "ratio")},
+    MeasurementType.FREQUENCY: {"Hz": (1.0, "Hz")},
+    MeasurementType.AMBIENT_TEMPERATURE: {"degC": (1.0, "degC"), "C": (1.0, "degC"), "°C": (1.0, "degC")},
+}
+
+# Explicit supported raw_status_flag mappings (case-insensitive, trimmed).
+# Unknown flags are NEVER treated as GOOD; they map to SUSPECT with a warning.
+RAW_STATUS_FLAG_MAP: Dict[str, str] = {
+    # GOOD
+    "OK": "GOOD",
+    "GOOD": "GOOD",
+    "VALID": "GOOD",
+    "NORMAL": "GOOD",
+    # SUSPECT
+    "SUSPECT": "SUSPECT",
+    "QUESTIONABLE": "SUSPECT",
+    "ESTIMATED": "SUSPECT",
+    "INTERPOLATED": "SUSPECT",
+    "STALE": "SUSPECT",
+    "HELD": "SUSPECT",
+    "FROZEN": "SUSPECT",
+    # BAD
+    "BAD": "BAD",
+    "INVALID": "BAD",
+    "ERROR": "BAD",
+    "FAULT": "BAD",
+    "COMM_FAIL": "BAD",
+    "SENSOR_FAIL": "BAD",
+    # OUT_OF_RANGE
+    "OUT_OF_RANGE": "OUT_OF_RANGE",
+    "OVER_RANGE": "OUT_OF_RANGE",
+    "UNDER_RANGE": "OUT_OF_RANGE",
+    "SATURATED": "OUT_OF_RANGE",
+    "CLIPPED": "OUT_OF_RANGE",
+    # CALIBRATION_EXPIRED
+    "CALIBRATION_EXPIRED": "CALIBRATION_EXPIRED",
+    "CAL_EXPIRED": "CALIBRATION_EXPIRED",
+    "UNCALIBRATED": "CALIBRATION_EXPIRED",
+    "EXPIRED_CALIBRATION": "CALIBRATION_EXPIRED",
+    # MISSING
+    "MISSING": "MISSING",
+    "NULL": "MISSING",
+    "NO_DATA": "MISSING",
+    "UNAVAILABLE": "MISSING",
+}
+
+
+def normalize_value_to_canonical(
+    mtype: MeasurementType,
+    value: float,
+    unit: str,
+) -> Optional[Tuple[float, str]]:
+    """
+    Converts a raw value in an explicitly supported unit to its canonical unit.
+    Returns None if the unit is missing, ambiguous, or unsupported for mtype.
+    """
+    if unit is None:
+        return None
+    clean_unit = unit.strip()
+    if not clean_unit:
+        return None
+    unit_map = UNIT_NORMALIZATION_TO_CANONICAL.get(mtype, {})
+    entry = unit_map.get(clean_unit)
+    if entry is None:
+        return None
+    scale, canonical_unit = entry
+    return float(value) * scale, canonical_unit
 
 
 @dataclass(frozen=True)
@@ -152,6 +256,21 @@ DEFAULT_SANITY_LIMITS: Dict[MeasurementType, GenericSanityLimits] = {
         min_value=0.0,
         max_value=100000.0,
         rationale="GridPulse data-quality convention: RMS voltage cannot be negative.",
+    ),
+    MeasurementType.VOLTAGE_AB: GenericSanityLimits(
+        min_value=0.0,
+        max_value=100000.0,
+        rationale="GridPulse data-quality convention: RMS line-to-line voltage cannot be negative and exceeds medium-voltage distribution ceilings above 100 kV.",
+    ),
+    MeasurementType.VOLTAGE_BC: GenericSanityLimits(
+        min_value=0.0,
+        max_value=100000.0,
+        rationale="GridPulse data-quality convention: RMS line-to-line voltage cannot be negative.",
+    ),
+    MeasurementType.VOLTAGE_CA: GenericSanityLimits(
+        min_value=0.0,
+        max_value=100000.0,
+        rationale="GridPulse data-quality convention: RMS line-to-line voltage cannot be negative.",
     ),
     MeasurementType.VOLTAGE_AVG: GenericSanityLimits(
         min_value=0.0,
@@ -251,6 +370,9 @@ DEFAULT_FLATLINE_THRESHOLDS: Dict[MeasurementType, FlatlineThreshold] = {
     MeasurementType.VOLTAGE_A: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.1, rel_tol=0.0),
     MeasurementType.VOLTAGE_B: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.1, rel_tol=0.0),
     MeasurementType.VOLTAGE_C: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.1, rel_tol=0.0),
+    MeasurementType.VOLTAGE_AB: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.1, rel_tol=0.0),
+    MeasurementType.VOLTAGE_BC: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.1, rel_tol=0.0),
+    MeasurementType.VOLTAGE_CA: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.1, rel_tol=0.0),
     MeasurementType.VOLTAGE_AVG: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.1, rel_tol=0.0),
     # Currents: 0.05 A absolute tolerance
     MeasurementType.CURRENT_A: FlatlineThreshold(min_consecutive_readings=5, abs_tol=0.05, rel_tol=0.0),

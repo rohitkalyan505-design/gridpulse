@@ -51,7 +51,12 @@ def validate_loading_thresholds(
     Returns:
         (is_valid, optional_issue)
     """
-    if not isinstance(continuous_threshold, (int, float)) or not isinstance(emergency_threshold, (int, float)):
+    if (
+        isinstance(continuous_threshold, bool)
+        or isinstance(emergency_threshold, bool)
+        or not isinstance(continuous_threshold, (int, float))
+        or not isinstance(emergency_threshold, (int, float))
+    ):
         return False, ProcessingIssue(
             stage="loading_analysis",
             severity=IssueSeverity.CRITICAL,

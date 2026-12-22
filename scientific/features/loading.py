@@ -42,13 +42,60 @@ from scientific.contracts.enums import (
     MeasurementQuality,
     OverloadSeverity,
 )
-from scientific.contracts.issues import ProcessingIssue
+from scientific.contracts.issues import (
+    ERR_CALIBRATION_EXPIRED,
+    ERR_INVALID_INPUT_QUALITY,
+    ProcessingIssue,
+    WARN_NON_MONOTONIC_TIMESTAMPS,
+)
 from scientific.contracts.measurement import CANONICAL_UNITS, Measurement
 from scientific.contracts.results import (
     ElectricalFeaturesResult,
     OverloadCycle,
     TransformerLoadingResult,
 )
+
+# Qualities that cannot produce a trustworthy deterministic loading result
+_UNUSABLE_QUALITIES = frozenset({
+    MeasurementQuality.BAD,
+    MeasurementQuality.OUT_OF_RANGE,
+    MeasurementQuality.MISSING,
+    MeasurementQuality.CALIBRATION_EXPIRED,
+})
+
+# Conservative quality severity rank (higher = less trustworthy)
+_QUALITY_RANK: Dict[MeasurementQuality, int] = {
+    MeasurementQuality.GOOD: 0,
+    MeasurementQuality.SUSPECT: 1,
+    MeasurementQuality.MISSING: 2,
+    MeasurementQuality.CALIBRATION_EXPIRED: 3,
+    MeasurementQuality.OUT_OF_RANGE: 4,
+    MeasurementQuality.BAD: 5,
+}
+
+
+def _worst_quality(qualities: List[MeasurementQuality]) -> MeasurementQuality:
+    """Returns the most conservative (least trustworthy) quality in qualities."""
+    if not qualities:
+        return MeasurementQuality.GOOD
+    return max(qualities, key=lambda q: _QUALITY_RANK.get(q, 0))
+
+
+def _propagate_derived_evidence(evidences: List[EvidenceClassification]) -> EvidenceClassification:
+    """
+    Conservative evidence propagation for deterministic loading calculations:
+    - Any UNKNOWN -> UNKNOWN
+    - Else any INFERRED -> INFERRED
+    - Else any MODELED -> MODELED
+    - Else (MEASURED / CALCULATED) -> CALCULATED
+    """
+    if any(e == EvidenceClassification.UNKNOWN for e in evidences):
+        return EvidenceClassification.UNKNOWN
+    if any(e == EvidenceClassification.INFERRED for e in evidences):
+        return EvidenceClassification.INFERRED
+    if any(e == EvidenceClassification.MODELED for e in evidences):
+        return EvidenceClassification.MODELED
+    return EvidenceClassification.CALCULATED
 
 
 # ==============================================================================
@@ -96,12 +143,12 @@ def normalize_apparent_power_to_canonical_kva(
         )
 
     val = apparent_power.value
-    if not isinstance(val, (int, float)) or not math.isfinite(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
         return None, ProcessingIssue(
             stage="loading_analysis",
             severity=IssueSeverity.CRITICAL,
             code="ERR_NON_FINITE_INPUT",
-            message=f"Apparent power value must be finite, got: {val}",
+            message=f"Apparent power value must be finite numeric, got: {val!r}",
             field_name="apparent_power",
         )
 
@@ -201,7 +248,7 @@ def calculate_record_loading(
         return None, [issue]
 
     rated_kva = asset_spec.rated_power_kva
-    if not isinstance(rated_kva, (int, float)) or not math.isfinite(rated_kva) or rated_kva <= 0.0:
+    if isinstance(rated_kva, bool) or not isinstance(rated_kva, (int, float)) or not math.isfinite(rated_kva) or rated_kva <= 0.0:
         issue = ProcessingIssue(
             stage="loading_analysis",
             severity=IssueSeverity.CRITICAL,
@@ -236,33 +283,79 @@ def calculate_record_loading(
         # Preserve invalid configuration for diagnostics, do not silently substitute or clamp
         return None, [thresh_issue]
 
-    # 3. Normalize apparent power to canonical kVA
+    # 3. Validate input apparent power quality and evidence (never upgrade invalid data)
+    if apparent_power is None:
+        return None, issues + [
+            ProcessingIssue(
+                stage="loading_analysis",
+                severity=IssueSeverity.WARNING,
+                code="ERR_INSUFFICIENT_TELEMETRY",
+                message="Apparent power measurement is missing or None.",
+                field_name="apparent_power",
+            )
+        ]
+
+    if apparent_power.quality in _UNUSABLE_QUALITIES or apparent_power.evidence == EvidenceClassification.UNKNOWN:
+        err_code = (
+            ERR_CALIBRATION_EXPIRED
+            if apparent_power.quality == MeasurementQuality.CALIBRATION_EXPIRED
+            else ("ERR_INSUFFICIENT_TELEMETRY" if apparent_power.quality == MeasurementQuality.MISSING else ERR_INVALID_INPUT_QUALITY)
+        )
+        issues.append(
+            ProcessingIssue(
+                stage="loading_analysis",
+                severity=IssueSeverity.WARNING if apparent_power.quality == MeasurementQuality.MISSING else IssueSeverity.CRITICAL,
+                code=err_code,
+                message=(
+                    f"Cannot compute trustworthy transformer loading from apparent power with "
+                    f"quality={apparent_power.quality.value}, evidence={apparent_power.evidence.value}."
+                ),
+                field_name="apparent_power",
+                timestamp=apparent_power.timestamp,
+            )
+        )
+        return None, issues
+
+    # 4. Normalize apparent power to canonical kVA
     s_actual_kva, s_issue = normalize_apparent_power_to_canonical_kva(apparent_power)
     if s_issue is not None:
         issues.append(s_issue)
         if s_actual_kva is None:
             return None, issues
 
-    # 4. Resolve effective calculation timestamp
+    # 5. Resolve effective calculation timestamp (reject naive timestamps)
     effective_ts = timestamp or apparent_power.timestamp
-    if effective_ts.tzinfo is None:
-        effective_ts = effective_ts.replace(tzinfo=timezone.utc)
+    if effective_ts.tzinfo is None or effective_ts.tzinfo.utcoffset(effective_ts) is None:
+        issues.append(
+            ProcessingIssue(
+                stage="loading_analysis",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_TIMEZONE_NAIVE",
+                message=f"Loading calculation timestamp '{effective_ts}' must be timezone-aware (UTC).",
+                field_name="timestamp",
+            )
+        )
+        return None, issues
 
-    # 5. Calculate loading ratio (L = S_actual / S_rated) and percentage (L% = L * 100)
+    # 6. Calculate loading ratio (L = S_actual / S_rated) and percentage (L% = L * 100)
     loading_ratio = s_actual_kva / rated_kva
     loading_percent = loading_ratio * 100.0
 
-    # 6. Deterministic screening-band classification
+    # 7. Deterministic screening-band classification
     state = classify_loading_state(loading_ratio, cont_thresh, emerg_thresh)
     is_overloaded = loading_ratio > cont_thresh
     is_emergency = loading_ratio > emerg_thresh
 
-    # 7. Construct Provenance
+    # Conservative evidence & quality propagation
+    derived_evidence = _propagate_derived_evidence([apparent_power.evidence])
+    derived_quality = apparent_power.quality
+
+    # 8. Construct Provenance
     provenance = {
         "formula_id": "TRANSFORMER_LOADING_RATIO",
         "equation": "L = S_actual_kVA / S_rated_kVA",
         "asset_id": asset_spec.asset_id,
-        "calculation_timestamp": datetime.now(timezone.utc).isoformat(),
+        "calculation_timestamp": effective_ts.isoformat(),
         "input_apparent_power": {
             "value": apparent_power.value,
             "unit": apparent_power.unit,
@@ -282,20 +375,20 @@ def calculate_record_loading(
     if calculation_provenance_extra:
         provenance.update(calculation_provenance_extra)
 
-    # 8. Create typed Measurement objects with CALCULATED evidence
+    # 9. Create typed Measurement objects preserving conservative evidence and quality
     m_loading_ratio = Measurement(
         value=loading_ratio,
         unit="pu",
-        evidence=EvidenceClassification.CALCULATED,
-        quality=apparent_power.quality,
+        evidence=derived_evidence,
+        quality=derived_quality,
         timestamp=effective_ts,
         metadata=provenance,
     )
     m_loading_percent = Measurement(
         value=loading_percent,
         unit="percent",
-        evidence=EvidenceClassification.CALCULATED,
-        quality=apparent_power.quality,
+        evidence=derived_evidence,
+        quality=derived_quality,
         timestamp=effective_ts,
         metadata=provenance,
     )
@@ -410,46 +503,101 @@ def calculate_batch_loading(
     )
 
     # 3. Extract and evaluate loading for each record
-    unusable_qualities = {
-        MeasurementQuality.BAD,
-        MeasurementQuality.OUT_OF_RANGE,
-        MeasurementQuality.MISSING,
-    }
-
     evaluated_records: List[Dict[str, Any]] = []
+    prev_seen_ts: Optional[datetime] = None
 
     for idx, feat in enumerate(features_list):
         s_meas = feat.apparent_power_kva if feat else None
         if s_meas is None:
+            missing_issue = ProcessingIssue(
+                stage="loading_analysis",
+                severity=IssueSeverity.WARNING,
+                code="ERR_INSUFFICIENT_TELEMETRY",
+                message=f"Record at index {idx} lacks apparent power measurement.",
+                field_name="apparent_power_kva",
+            )
+            all_issues.append(missing_issue)
             evaluated_records.append({
                 "is_usable": False,
                 "timestamp": None,
                 "loading_ratio": None,
                 "s_actual_kva": None,
                 "quality": MeasurementQuality.MISSING,
-                "issue": ProcessingIssue(
-                    stage="loading_analysis",
-                    severity=IssueSeverity.WARNING,
-                    code="ERR_INSUFFICIENT_TELEMETRY",
-                    message=f"Record at index {idx} lacks apparent power measurement.",
-                    field_name="apparent_power_kva",
-                ),
+                "input_evidence": EvidenceClassification.UNKNOWN,
+                "derived_evidence": EvidenceClassification.UNKNOWN,
+                "unit": "kVA",
+                "issue": missing_issue,
             })
             continue
 
         ts = s_meas.timestamp
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
+        if ts.tzinfo is None or ts.tzinfo.utcoffset(ts) is None:
+            naive_issue = ProcessingIssue(
+                stage="loading_analysis",
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_TIMEZONE_NAIVE",
+                message=f"Record at index {idx} has timezone-naive timestamp '{ts}'.",
+                field_name="timestamp",
+            )
+            all_issues.append(naive_issue)
+            evaluated_records.append({
+                "is_usable": False,
+                "timestamp": None,
+                "loading_ratio": None,
+                "s_actual_kva": None,
+                "quality": MeasurementQuality.BAD,
+                "input_evidence": s_meas.evidence,
+                "derived_evidence": EvidenceClassification.UNKNOWN,
+                "unit": s_meas.unit,
+                "issue": naive_issue,
+            })
+            continue
 
-        # Quality check
-        if s_meas.quality in unusable_qualities or s_meas.evidence == EvidenceClassification.UNKNOWN:
+        if prev_seen_ts is not None and ts <= prev_seen_ts:
+            all_issues.append(
+                ProcessingIssue(
+                    stage="loading_analysis",
+                    severity=IssueSeverity.WARNING,
+                    code=WARN_NON_MONOTONIC_TIMESTAMPS,
+                    message=(
+                        f"Non-monotonic timestamp at index {idx}: {ts.isoformat()} "
+                        f"(preceding: {prev_seen_ts.isoformat()})."
+                    ),
+                    field_name="timestamp",
+                    timestamp=ts,
+                )
+            )
+        prev_seen_ts = ts
+
+        # Quality and evidence check
+        if s_meas.quality in _UNUSABLE_QUALITIES or s_meas.evidence == EvidenceClassification.UNKNOWN:
+            err_code = (
+                ERR_CALIBRATION_EXPIRED
+                if s_meas.quality == MeasurementQuality.CALIBRATION_EXPIRED
+                else ("ERR_INSUFFICIENT_TELEMETRY" if s_meas.quality == MeasurementQuality.MISSING else ERR_INVALID_INPUT_QUALITY)
+            )
+            q_issue = ProcessingIssue(
+                stage="loading_analysis",
+                severity=IssueSeverity.WARNING if s_meas.quality == MeasurementQuality.MISSING else IssueSeverity.CRITICAL,
+                code=err_code,
+                message=(
+                    f"Record at index {idx} excluded from loading calculation due to "
+                    f"quality={s_meas.quality.value}, evidence={s_meas.evidence.value}."
+                ),
+                field_name="apparent_power_kva",
+                timestamp=ts,
+            )
+            all_issues.append(q_issue)
             evaluated_records.append({
                 "is_usable": False,
                 "timestamp": ts,
                 "loading_ratio": None,
                 "s_actual_kva": None,
                 "quality": s_meas.quality,
-                "issue": None,
+                "input_evidence": s_meas.evidence,
+                "derived_evidence": EvidenceClassification.UNKNOWN,
+                "unit": s_meas.unit,
+                "issue": q_issue,
             })
             continue
 
@@ -462,6 +610,9 @@ def calculate_batch_loading(
                 "loading_ratio": None,
                 "s_actual_kva": None,
                 "quality": s_meas.quality,
+                "input_evidence": s_meas.evidence,
+                "derived_evidence": EvidenceClassification.UNKNOWN,
+                "unit": s_meas.unit,
                 "issue": s_issue,
             })
             continue
@@ -473,6 +624,9 @@ def calculate_batch_loading(
             "loading_ratio": l_ratio,
             "s_actual_kva": s_val,
             "quality": s_meas.quality,
+            "input_evidence": s_meas.evidence,
+            "derived_evidence": _propagate_derived_evidence([s_meas.evidence]),
+            "unit": s_meas.unit,
             "issue": None,
         })
 
@@ -482,6 +636,8 @@ def calculate_batch_loading(
     # No trapezoidal or linear interpolation.
     total_weighted_loading = 0.0
     total_valid_duration_seconds = 0.0
+    tw_participating_qualities: List[MeasurementQuality] = []
+    tw_participating_evidences: List[EvidenceClassification] = []
 
     n_records = len(evaluated_records)
     for k in range(n_records - 1):
@@ -503,6 +659,8 @@ def calculate_batch_loading(
         if 0 < delta_t <= max_gap:
             total_weighted_loading += curr["loading_ratio"] * delta_t
             total_valid_duration_seconds += delta_t
+            tw_participating_qualities.append(curr["quality"])
+            tw_participating_evidences.append(curr["derived_evidence"])
         # else: interval exceeds max_gap or non-positive, excluded without bridging
 
     time_weighted_avg = None
@@ -513,6 +671,8 @@ def calculate_batch_loading(
     peak_ratio = None
     peak_ts = None
     peak_s_kva = None
+    peak_quality = MeasurementQuality.GOOD
+    peak_evidence = EvidenceClassification.CALCULATED
 
     for rec in evaluated_records:
         if not rec["is_usable"] or rec["loading_ratio"] is None:
@@ -522,6 +682,8 @@ def calculate_batch_loading(
             peak_ratio = lr
             peak_ts = rec["timestamp"]
             peak_s_kva = rec["s_actual_kva"]
+            peak_quality = rec["quality"]
+            peak_evidence = rec["derived_evidence"]
 
     # 6. Deterministic Overload Cycles and Continuity Breaks
     # Overload begins when L_k > continuous_threshold.
@@ -675,18 +837,42 @@ def calculate_batch_loading(
         peak_ratio is not None and peak_ratio > emerg_thresh
     )
 
-    # 7. Package Measurements & Result
-    now_utc = datetime.now(timezone.utc)
-    batch_ts = peak_ts or now_utc
+    # 7. Package Measurements & Result (strictly preserving timestamps, quality, and evidence)
+    latest_rec: Optional[Dict[str, Any]] = None
+    for rec in evaluated_records:
+        if rec["is_usable"] and rec["loading_ratio"] is not None and rec["timestamp"] is not None:
+            if latest_rec is None or rec["timestamp"] >= latest_rec["timestamp"]:
+                latest_rec = rec
+
+    latest_ts = latest_rec["timestamp"] if latest_rec is not None else None
+    latest_loading_ratio = latest_rec["loading_ratio"] if latest_rec is not None else None
+    latest_loading_percent = (latest_loading_ratio * 100.0) if latest_loading_ratio is not None else None
+    latest_state = (
+        classify_loading_state(latest_loading_ratio, cont_thresh, emerg_thresh)
+        if latest_loading_ratio is not None
+        else None
+    )
+    latest_s_meas = (
+        Measurement(
+            value=latest_rec["s_actual_kva"],
+            unit="kVA",
+            evidence=latest_rec["input_evidence"],
+            quality=latest_rec["quality"],
+            timestamp=latest_ts,
+            metadata={"normalized_from": latest_rec["unit"]},
+        )
+        if latest_rec is not None
+        else None
+    )
 
     m_tw_avg = None
-    if time_weighted_avg is not None:
+    if time_weighted_avg is not None and latest_ts is not None:
         m_tw_avg = Measurement(
             value=time_weighted_avg,
             unit="pu",
-            evidence=EvidenceClassification.CALCULATED,
-            quality=MeasurementQuality.GOOD,
-            timestamp=batch_ts,
+            evidence=_propagate_derived_evidence(tw_participating_evidences),
+            quality=_worst_quality(tw_participating_qualities),
+            timestamp=latest_ts,
             metadata={
                 "formula_id": "FORWARD_INTERVAL_TIME_WEIGHTED_AVERAGE",
                 "equation": "SUM(L_k * delta_t_k) / SUM(delta_t_k)",
@@ -698,12 +884,12 @@ def calculate_batch_loading(
         )
 
     m_peak_loading = None
-    if peak_ratio is not None:
+    if peak_ratio is not None and peak_ts is not None:
         m_peak_loading = Measurement(
             value=peak_ratio,
             unit="pu",
-            evidence=EvidenceClassification.CALCULATED,
-            quality=MeasurementQuality.GOOD,
+            evidence=peak_evidence,
+            quality=peak_quality,
             timestamp=peak_ts,
             metadata={
                 "formula_id": "PEAK_LOADING_RATIO",
@@ -712,48 +898,28 @@ def calculate_batch_loading(
             },
         )
 
-    # Resolve latest instantaneous loading state from the last usable record
-    latest_loading_ratio = None
-    latest_loading_percent = None
-    latest_state = None
-    latest_s_meas = None
-
-    for rec in reversed(evaluated_records):
-        if rec["is_usable"] and rec["loading_ratio"] is not None:
-            latest_loading_ratio = rec["loading_ratio"]
-            latest_loading_percent = rec["loading_ratio"] * 100.0
-            latest_state = classify_loading_state(rec["loading_ratio"], cont_thresh, emerg_thresh)
-            latest_s_meas = Measurement(
-                value=rec["s_actual_kva"],
-                unit="kVA",
-                evidence=EvidenceClassification.CALCULATED,
-                quality=rec["quality"],
-                timestamp=rec["timestamp"],
-            )
-            break
-
     m_latest_ratio = None
     m_latest_percent = None
-    if latest_loading_ratio is not None:
+    if latest_loading_ratio is not None and latest_ts is not None and latest_rec is not None:
         m_latest_ratio = Measurement(
             value=latest_loading_ratio,
             unit="pu",
-            evidence=EvidenceClassification.CALCULATED,
-            quality=MeasurementQuality.GOOD,
-            timestamp=batch_ts,
+            evidence=latest_rec["derived_evidence"],
+            quality=latest_rec["quality"],
+            timestamp=latest_ts,
         )
         m_latest_percent = Measurement(
             value=latest_loading_percent,
             unit="percent",
-            evidence=EvidenceClassification.CALCULATED,
-            quality=MeasurementQuality.GOOD,
-            timestamp=batch_ts,
+            evidence=latest_rec["derived_evidence"],
+            quality=latest_rec["quality"],
+            timestamp=latest_ts,
         )
 
     batch_provenance = {
         "formula_id": "BATCH_TRANSFORMER_LOADING",
         "asset_id": asset_spec.asset_id,
-        "calculation_timestamp": now_utc.isoformat(),
+        "calculation_timestamp": latest_ts.isoformat() if latest_ts is not None else None,
         "rated_power_kva": rated_kva,
         "threshold_configuration": {
             "continuous_threshold_pu": cont_thresh,
@@ -770,7 +936,7 @@ def calculate_batch_loading(
     }
 
     result = TransformerLoadingResult(
-        is_computed=True,
+        is_computed=latest_rec is not None,
         loading_ratio_pu=m_latest_ratio,
         loading_percent=m_latest_percent,
         loading_state=latest_state,

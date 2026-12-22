@@ -844,5 +844,359 @@ class TestGroup10TargetedAuditRegression(unittest.TestCase):
         self.assertFalse(res[0].is_integration_complete)
 
 
+class TestStage2ThermalHardening(unittest.TestCase):
+    """Stage 2 regression tests for S-01 (missing loading != 0) and S-07 (asset/domain/gap validation)."""
+
+    def setUp(self):
+        self.engine = ThermalCalculationEngine()
+        self.t0 = datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(hours=1)
+        self.t2 = self.t1 + timedelta(hours=1)
+        self.t3 = self.t2 + timedelta(hours=1)
+
+    def test_s01_missing_loading_after_valid_observation_halts_propagation(self):
+        lrs = [
+            make_loading_record(1.0, self.t0),
+            TransformerLoadingResult(is_computed=True, loading_ratio_pu=None, peak_loading_timestamp=self.t1),
+            make_loading_record(1.0, self.t2),
+        ]
+        inp = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=lrs,
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0, 30.0],
+            measured_top_oil_series=[85.0, None, None],
+            measured_hot_spot_series=[110.0, None, None],
+            continuity_tolerance_seconds=7200.0,
+        )
+        res, issues = self.engine.analyze_batch(inp)
+        self.assertTrue(any(i.code == "ERR_INSUFFICIENT_TELEMETRY" for i in issues))
+        # Step 1 has missing load -> cannot propagate to Step 2
+        self.assertTrue(res[1].is_continuity_break)
+        self.assertIsNone(res[1].forward_interval_result.equivalent_aging_hours)
+        self.assertIsNone(res[2].hot_spot_temp_c)
+        self.assertTrue(res[2].is_thermal_quarantined)
+        self.assertFalse(res[0].is_integration_complete)
+
+    def test_s01_explicit_zero_load_accepted_and_distinct_from_missing(self):
+        lrs = [make_loading_record(0.0, self.t0), make_loading_record(0.0, self.t1)]
+        inp = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=lrs,
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0],
+            measured_top_oil_series=[55.0, None],
+            measured_hot_spot_series=[60.0, None],
+            continuity_tolerance_seconds=7200.0,
+        )
+        res, issues = self.engine.analyze_batch(inp)
+        self.assertFalse(any(i.code == "ERR_INSUFFICIENT_TELEMETRY" for i in issues))
+        self.assertIsNotNone(res[1].hot_spot_temp_c)
+        self.assertEqual(res[1].hot_spot_temp_c.evidence, EvidenceClassification.MODELED)
+        self.assertTrue(res[0].is_integration_complete)
+
+    def test_s01_recovery_after_missing_loading_when_sensors_resume(self):
+        lrs = [
+            TransformerLoadingResult(is_computed=True, loading_ratio_pu=None, peak_loading_timestamp=self.t0),
+            make_loading_record(1.0, self.t1),
+            make_loading_record(1.0, self.t2),
+        ]
+        inp = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=lrs,
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0, 30.0],
+            measured_top_oil_series=[None, 85.0, None],
+            measured_hot_spot_series=[None, 110.0, None],
+            continuity_tolerance_seconds=7200.0,
+        )
+        res, _ = self.engine.analyze_batch(inp)
+        self.assertTrue(res[0].is_thermal_quarantined)
+        # Step 1 recovers from direct sensors; Step 2 propagates cleanly
+        self.assertEqual(res[1].hot_spot_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertIsNotNone(res[2].hot_spot_temp_c)
+        self.assertEqual(res[2].hot_spot_temp_c.evidence, EvidenceClassification.MODELED)
+
+    def test_s07_mismatched_and_missing_asset_id_rejected(self):
+        lrs = [make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)]
+        inp_wrong = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=lrs,
+            thermal_parameters=make_valid_ieee_params("TX-OTHER"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0],
+            measured_top_oil_series=[85.0, None],
+            measured_hot_spot_series=[110.0, None],
+            continuity_tolerance_seconds=7200.0,
+        )
+        res_w, issues_w = self.engine.analyze_batch(inp_wrong)
+        self.assertTrue(any(i.code == "ERR_ASSET_ID_MISMATCH" for i in issues_w))
+        self.assertIsNone(res_w[1].hot_spot_temp_c)
+
+        inp_missing = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=lrs,
+            thermal_parameters=make_valid_ieee_params(""),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            continuity_tolerance_seconds=7200.0,
+        )
+        _, issues_m = self.engine.analyze_batch(inp_missing)
+        self.assertTrue(any(i.code == "ERR_ASSET_ID_MISMATCH" for i in issues_m))
+
+    def test_s07_non_finite_and_invalid_domain_parameters_rejected(self):
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            params = ThermalModelParameters(
+                rated_top_oil_rise_k=make_provenanced_param("rated_top_oil_rise_k", bad_val, "K", asset_id="TX-01"),
+                rated_hot_spot_rise_k=make_provenanced_param("rated_hot_spot_rise_k", 25.0, "K", asset_id="TX-01"),
+                loss_ratio_r=make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+                oil_exponent_x=make_provenanced_param("oil_exponent_x", 0.8, "", asset_id="TX-01"),
+                winding_exponent_y=make_provenanced_param("winding_exponent_y", 0.8, "", asset_id="TX-01"),
+                time_constant_oil_hours=make_provenanced_param("time_constant_oil_hours", 3.0, "h", asset_id="TX-01"),
+                time_constant_winding_hours=make_provenanced_param("time_constant_winding_hours", 0.1, "h", asset_id="TX-01"),
+            )
+            issues = params.validate_for_high_consequence(ThermalModelStandard.IEEE, expected_asset_id="TX-01")
+            self.assertTrue(any(i.code == ERR_INVALID_PARAMETER_VALUE for i in issues))
+
+        # Deferred oil_exponent_x domain bound (Option A): positive finite values are accepted;
+        # tau_w >= tau_o physical constraint remains enforced.
+        for accepted_x in (1.3, 5.0):
+            params_x = ThermalModelParameters(
+                rated_top_oil_rise_k=make_provenanced_param("rated_top_oil_rise_k", 55.0, "K", asset_id="TX-01"),
+                rated_hot_spot_rise_k=make_provenanced_param("rated_hot_spot_rise_k", 25.0, "K", asset_id="TX-01"),
+                loss_ratio_r=make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+                oil_exponent_x=make_provenanced_param("oil_exponent_x", accepted_x, "", asset_id="TX-01"),
+                winding_exponent_y=make_provenanced_param("winding_exponent_y", 0.8, "", asset_id="TX-01"),
+                time_constant_oil_hours=make_provenanced_param("time_constant_oil_hours", 3.0, "h", asset_id="TX-01"),
+                time_constant_winding_hours=make_provenanced_param("time_constant_winding_hours", 0.1, "h", asset_id="TX-01"),
+            )
+            x_issues = params_x.validate_for_high_consequence(ThermalModelStandard.IEEE, expected_asset_id="TX-01")
+            self.assertFalse(any(i.field_name == "oil_exponent_x" for i in x_issues))
+
+        for bad_x in (0.0, -0.8, float("nan"), float("inf"), float("-inf"), True):
+            params_bad_x = ThermalModelParameters(
+                rated_top_oil_rise_k=make_provenanced_param("rated_top_oil_rise_k", 55.0, "K", asset_id="TX-01"),
+                rated_hot_spot_rise_k=make_provenanced_param("rated_hot_spot_rise_k", 25.0, "K", asset_id="TX-01"),
+                loss_ratio_r=make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+                oil_exponent_x=make_provenanced_param("oil_exponent_x", bad_x, "", asset_id="TX-01"),
+                winding_exponent_y=make_provenanced_param("winding_exponent_y", 0.8, "", asset_id="TX-01"),
+                time_constant_oil_hours=make_provenanced_param("time_constant_oil_hours", 3.0, "h", asset_id="TX-01"),
+                time_constant_winding_hours=make_provenanced_param("time_constant_winding_hours", 0.1, "h", asset_id="TX-01"),
+            )
+            bad_x_issues = params_bad_x.validate_for_high_consequence(ThermalModelStandard.IEEE, expected_asset_id="TX-01")
+            self.assertTrue(
+                any(i.code == ERR_INVALID_PARAMETER_VALUE and i.field_name == "oil_exponent_x" for i in bad_x_issues),
+                f"Expected ERR_INVALID_PARAMETER_VALUE for oil_exponent_x={bad_x!r}",
+            )
+
+        # tau_w >= tau_o physical constraint remains enforced
+        params_dom = ThermalModelParameters(
+            rated_top_oil_rise_k=make_provenanced_param("rated_top_oil_rise_k", 55.0, "K", asset_id="TX-01"),
+            rated_hot_spot_rise_k=make_provenanced_param("rated_hot_spot_rise_k", 25.0, "K", asset_id="TX-01"),
+            loss_ratio_r=make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+            oil_exponent_x=make_provenanced_param("oil_exponent_x", 0.8, "", asset_id="TX-01"),
+            winding_exponent_y=make_provenanced_param("winding_exponent_y", 0.8, "", asset_id="TX-01"),
+            time_constant_oil_hours=make_provenanced_param("time_constant_oil_hours", 0.5, "h", asset_id="TX-01"),
+            time_constant_winding_hours=make_provenanced_param("time_constant_winding_hours", 1.0, "h", asset_id="TX-01"),
+        )
+        dom_issues = params_dom.validate_for_high_consequence(ThermalModelStandard.IEEE, expected_asset_id="TX-01")
+        codes = {i.code for i in dom_issues}
+        self.assertIn(ERR_INVALID_PARAMETER_VALUE, codes)
+
+    def test_s07_invalid_loading_quality_halts_and_post_gap_emits_error(self):
+        t_gap = self.t1 + timedelta(hours=5)
+        lrs = [
+            TransformerLoadingResult(
+                is_computed=True,
+                loading_ratio_pu=Measurement(1.0, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.BAD, self.t0),
+                peak_loading_timestamp=self.t0,
+            ),
+            make_loading_record(1.0, self.t1),
+            make_loading_record(1.0, t_gap),
+            make_loading_record(1.0, t_gap + timedelta(hours=1)),
+        ]
+        inp = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=lrs,
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0, 30.0, 30.0],
+            measured_top_oil_series=[85.0, 85.0, None, None],
+            measured_hot_spot_series=[110.0, 110.0, None, None],
+            continuity_tolerance_seconds=900.0,
+        )
+        res, issues = self.engine.analyze_batch(inp)
+        self.assertTrue(any(i.code == "ERR_INVALID_LOADING_QUALITY" for i in issues))
+        # Post-gap step (index 2) has neither sensor -> must emit ERR_UNESTABLISHED_INITIAL_THERMAL_STATE
+        self.assertTrue(res[2].is_thermal_quarantined)
+        self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in res[2].issues))
+
+
+class TestStage2TargetedThermalFixes(unittest.TestCase):
+    """Targeted correction pass regression tests for S-07 prior state and S-01 single-sample completeness."""
+
+    def setUp(self):
+        self.engine = ThermalCalculationEngine()
+        self.t0 = datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(hours=1)
+
+    def _run_with_prior(self, prior, loading=None, hs_series=None, oil_series=None, amb_series=None):
+        lrs = loading if loading is not None else [make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)]
+        inp = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=lrs,
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=amb_series if amb_series is not None else [30.0, 30.0],
+            measured_top_oil_series=oil_series,
+            measured_hot_spot_series=hs_series,
+            initial_prior_thermal_state=prior,
+            continuity_tolerance_seconds=7200.0,
+        )
+        return self.engine.analyze_batch(inp)
+
+    def _make_prior(
+        self,
+        ts=None,
+        oil_rise=55.0,
+        hs_rise=25.0,
+        oil_temp=None,
+        hs_temp=None,
+        quality=MeasurementQuality.GOOD,
+        evidence=EvidenceClassification.MODELED,
+    ):
+        pts = ts if ts is not None else (self.t0 - timedelta(minutes=5))
+        return ThermalStateResult(
+            is_computed=True,
+            top_oil_temp_c=Measurement(oil_temp, "°C", evidence, quality, pts) if oil_temp is not None else None,
+            hot_spot_temp_c=Measurement(hs_temp, "°C", evidence, quality, pts) if hs_temp is not None else None,
+            top_oil_rise_k=Measurement(oil_rise, "K", evidence, quality, pts),
+            hot_spot_rise_k=Measurement(hs_rise, "K", evidence, quality, pts),
+            timestamp=pts,
+            asset_id="TX-01",
+        )
+
+    def test_prior_nan_top_oil_rise_quarantined_without_crash(self):
+        res, issues = self._run_with_prior(self._make_prior(oil_rise=float("nan")))
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in issues))
+
+    def test_prior_infinite_temperature_rejected(self):
+        res, issues = self._run_with_prior(self._make_prior(hs_temp=float("inf")))
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in issues))
+
+    def test_prior_bad_finite_rejected(self):
+        res, issues = self._run_with_prior(self._make_prior(quality=MeasurementQuality.BAD))
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in issues))
+
+    def test_prior_out_of_range_rejected(self):
+        res, issues = self._run_with_prior(self._make_prior(quality=MeasurementQuality.OUT_OF_RANGE))
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in issues))
+
+    def test_prior_unknown_evidence_rejected(self):
+        res, issues = self._run_with_prior(self._make_prior(evidence=EvidenceClassification.UNKNOWN))
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertTrue(any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE for i in issues))
+
+    def test_prior_future_timestamp_rejected(self):
+        future_ts = self.t0 + timedelta(hours=1)
+        res, issues = self._run_with_prior(self._make_prior(ts=future_ts))
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertTrue(any(i.code == WARN_NON_MONOTONIC_TIMESTAMPS for i in issues))
+
+    def test_prior_valid_historical_and_suspect_quality_propagated(self):
+        res_good, issues_good = self._run_with_prior(self._make_prior())
+        self.assertFalse(res_good[0].is_thermal_quarantined)
+        self.assertAlmostEqual(res_good[0].hot_spot_temp_c.value, 110.0)
+        self.assertEqual(res_good[0].hot_spot_temp_c.quality, MeasurementQuality.GOOD)
+        self.assertEqual(res_good[0].hot_spot_temp_c.evidence, EvidenceClassification.MODELED)
+        self.assertFalse(any(i.severity == IssueSeverity.CRITICAL for i in issues_good))
+
+        res_sus, _ = self._run_with_prior(self._make_prior(quality=MeasurementQuality.SUSPECT))
+        self.assertEqual(res_sus[0].hot_spot_temp_c.quality, MeasurementQuality.SUSPECT)
+        self.assertEqual(res_sus[0].cumulative_aging_hours.quality, MeasurementQuality.SUSPECT)
+
+    def test_prior_inferred_evidence_propagated_across_batch(self):
+        prior_inf = self._make_prior(evidence=EvidenceClassification.INFERRED)
+        t2 = self.t1 + timedelta(hours=1)
+        lrs = [make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1), make_loading_record(1.0, t2)]
+        res, issues = self._run_with_prior(prior_inf, loading=lrs, amb_series=[30.0, 30.0, 30.0])
+        self.assertFalse(any(i.severity == IssueSeverity.CRITICAL for i in issues))
+        for step in res:
+            self.assertEqual(step.top_oil_rise_k.evidence, EvidenceClassification.INFERRED)
+            self.assertEqual(step.top_oil_temp_c.evidence, EvidenceClassification.INFERRED)
+            self.assertEqual(step.hot_spot_rise_k.evidence, EvidenceClassification.INFERRED)
+            self.assertEqual(step.hot_spot_temp_c.evidence, EvidenceClassification.INFERRED)
+            self.assertEqual(step.aging_acceleration_factor_faa.evidence, EvidenceClassification.INFERRED)
+            self.assertEqual(step.relative_ageing_rate_v.evidence, EvidenceClassification.INFERRED)
+            self.assertEqual(step.forward_interval_result.equivalent_aging_hours.evidence, EvidenceClassification.INFERRED)
+        self.assertEqual(res[0].cumulative_aging_hours.evidence, EvidenceClassification.INFERRED)
+        self.assertEqual(res[0].loss_of_life_percent.evidence, EvidenceClassification.INFERRED)
+
+    def test_s01_single_sample_missing_loading_with_hs_sensor_incomplete(self):
+        lr_miss = TransformerLoadingResult(is_computed=False, loading_ratio_pu=None, peak_loading_timestamp=self.t0)
+        res, issues = self._run_with_prior(
+            None,
+            loading=[lr_miss],
+            hs_series=[110.0],
+            amb_series=[30.0],
+        )
+        # Direct measured hot spot is preserved
+        self.assertEqual(res[0].hot_spot_temp_c.value, 110.0)
+        self.assertEqual(res[0].hot_spot_temp_c.evidence, EvidenceClassification.MEASURED)
+        # Derived integration MUST be incomplete and aging output None
+        self.assertFalse(res[0].is_integration_complete)
+        self.assertIsNone(res[0].forward_interval_result.equivalent_aging_hours)
+        self.assertIsNone(res[0].cumulative_aging_hours)
+        self.assertTrue(any(i.code == "ERR_INSUFFICIENT_TELEMETRY" for i in issues))
+        self.assertTrue(any(i.code == WARN_INCOMPLETE_INTEGRATION_WINDOW for i in issues))
+
+    def test_s01_single_sample_explicit_zero_loading_complete(self):
+        res, issues = self._run_with_prior(
+            None,
+            loading=[make_loading_record(0.0, self.t0)],
+            hs_series=[60.0],
+            amb_series=[30.0],
+        )
+        self.assertTrue(res[0].is_integration_complete)
+        self.assertIsNotNone(res[0].forward_interval_result.equivalent_aging_hours)
+        self.assertAlmostEqual(res[0].forward_interval_result.equivalent_aging_hours.value, 0.0)
+        self.assertFalse(any(i.code == "ERR_INSUFFICIENT_TELEMETRY" for i in issues))
+
+    def test_s01_single_sample_missing_loading_no_sensor_quarantined(self):
+        lr_miss = TransformerLoadingResult(is_computed=False, loading_ratio_pu=None, peak_loading_timestamp=self.t0)
+        res, issues = self._run_with_prior(None, loading=[lr_miss], amb_series=[30.0])
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertFalse(res[0].is_integration_complete)
+        self.assertIsNone(res[0].hot_spot_temp_c)
+        self.assertIsNone(res[0].forward_interval_result.equivalent_aging_hours)
+        self.assertTrue(any(i.code == "ERR_INSUFFICIENT_TELEMETRY" for i in issues))
+
+
 if __name__ == "__main__":
     unittest.main()

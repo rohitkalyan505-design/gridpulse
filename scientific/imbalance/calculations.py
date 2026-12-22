@@ -46,15 +46,20 @@ from scientific.contracts.enums import (
     MeasurementQuality,
     ParameterSourceClass,
     PhaseSequence,
+    PhasorAngleConvention,
 )
 from scientific.contracts.issues import (
+    ERR_CALIBRATION_EXPIRED,
     ERR_DEGENERATE_POSITIVE_SEQUENCE,
     ERR_INCOMPLETE_THREE_PHASE_TELEMETRY,
+    ERR_INVALID_INPUT_QUALITY,
     ERR_INVALID_PHASE_SEQUENCE,
+    ERR_INVALID_PHASOR_CONVENTION,
     ERR_MISMATCHED_PHASE_TIMESTAMPS,
     ERR_MISSING_PHASOR_ANGLES,
     ERR_MISSING_TIMESTAMP,
     ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED,
+    ERR_UNSUPPORTED_ANGLE_UNIT,
     ERR_UNVALIDATED_DERATING_PARAMETERS,
     ProcessingIssue,
     WARN_CURRENT_UNBALANCE_EXCEEDS_LIMIT,
@@ -81,6 +86,74 @@ OPERATOR_A2: complex = OPERATOR_A * OPERATOR_A  # exp(j * 4*pi/3) = conj(a)
 # Numerical threshold for positive-sequence denominator safety
 NEAR_ZERO_SEQUENCE_THRESHOLD: float = 1e-6
 RECONSTRUCTION_TOLERANCE: float = 1e-9
+
+_ALLOWED_ANGLE_DEG_UNITS = frozenset({"degrees", "deg", "degree", "°"})
+_UNUSABLE_QUALITIES = frozenset({
+    MeasurementQuality.BAD,
+    MeasurementQuality.OUT_OF_RANGE,
+    MeasurementQuality.CALIBRATION_EXPIRED,
+    MeasurementQuality.MISSING,
+})
+_QUALITY_RANK = {
+    MeasurementQuality.GOOD: 0,
+    MeasurementQuality.SUSPECT: 1,
+    MeasurementQuality.MISSING: 2,
+    MeasurementQuality.CALIBRATION_EXPIRED: 3,
+    MeasurementQuality.OUT_OF_RANGE: 4,
+    MeasurementQuality.BAD: 5,
+}
+
+
+def _propagate_evidence(evidences: List[EvidenceClassification]) -> EvidenceClassification:
+    """
+    Conservative evidence propagation lattice:
+    - Any UNKNOWN -> UNKNOWN (never upgrade UNKNOWN to known)
+    - Else any INFERRED -> INFERRED (never upgrade INFERRED to MODELED/CALCULATED)
+    - Else any MODELED -> MODELED (never upgrade MODELED to CALCULATED)
+    - Else (MEASURED / CALCULATED) -> CALCULATED
+    """
+    if any(e == EvidenceClassification.UNKNOWN for e in evidences):
+        return EvidenceClassification.UNKNOWN
+    if any(e == EvidenceClassification.INFERRED for e in evidences):
+        return EvidenceClassification.INFERRED
+    if any(e == EvidenceClassification.MODELED for e in evidences):
+        return EvidenceClassification.MODELED
+    return EvidenceClassification.CALCULATED
+
+
+def _propagate_quality(qualities: List[MeasurementQuality]) -> MeasurementQuality:
+    """Returns the most conservative (least trustworthy) quality classification."""
+    if not qualities:
+        return MeasurementQuality.GOOD
+    return max(qualities, key=lambda q: _QUALITY_RANK.get(q, 0))
+
+
+def _check_unusable_quality(
+    qualities_with_labels: List[Tuple[str, MeasurementQuality]],
+    stage_name: str,
+    field_name: str,
+    timestamp: datetime,
+) -> Optional[ProcessingIssue]:
+    """Returns a CRITICAL ProcessingIssue if any input quality is unusable."""
+    for label, q in qualities_with_labels:
+        if q in _UNUSABLE_QUALITIES:
+            code = (
+                ERR_CALIBRATION_EXPIRED
+                if q == MeasurementQuality.CALIBRATION_EXPIRED
+                else (ERR_INCOMPLETE_THREE_PHASE_TELEMETRY if q == MeasurementQuality.MISSING else ERR_INVALID_INPUT_QUALITY)
+            )
+            return ProcessingIssue(
+                stage=stage_name,
+                severity=IssueSeverity.WARNING if q == MeasurementQuality.MISSING else IssueSeverity.CRITICAL,
+                code=code,
+                message=(
+                    f"Cannot compute trustworthy imbalance metric: input '{label}' has unusable "
+                    f"quality '{q.value}'. Invalid measurements are never upgraded to GOOD."
+                ),
+                field_name=field_name,
+                timestamp=timestamp,
+            )
+    return None
 
 
 def calculate_phase_magnitude_imbalance(
@@ -119,15 +192,15 @@ def calculate_phase_magnitude_imbalance(
     val_b = p_b.magnitude.value
     val_c = p_c.magnitude.value
 
-    # 2. Non-finite or negative magnitude checks
+    # 2. Non-finite, bool, or negative magnitude checks
     for val, p_name in [(val_a, "Phase A"), (val_b, "Phase B"), (val_c, "Phase C")]:
-        if not math.isfinite(val):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             issues.append(
                 ProcessingIssue(
                     stage=stage_name,
                     severity=IssueSeverity.CRITICAL,
                     code="ERR_NON_FINITE_INPUT",
-                    message=f"Non-finite magnitude {val} on {p_name}.",
+                    message=f"Non-finite or invalid magnitude {val!r} on {p_name}.",
                     field_name=f"{quantity_type.lower()}_magnitude",
                     timestamp=ts,
                 )
@@ -145,6 +218,17 @@ def calculate_phase_magnitude_imbalance(
                 )
             )
             return None, issues
+
+    # 2b. Reject unusable input qualities (never upgrade BAD / OUT_OF_RANGE / CALIBRATION_EXPIRED / MISSING)
+    q_issue = _check_unusable_quality(
+        [("Phase A", p_a.magnitude.quality), ("Phase B", p_b.magnitude.quality), ("Phase C", p_c.magnitude.quality)],
+        stage_name=stage_name,
+        field_name=f"{quantity_type.lower()}_magnitude",
+        timestamp=ts,
+    )
+    if q_issue is not None:
+        issues.append(q_issue)
+        return None, issues
 
     # 3. Unit consistency check
     unit_a = p_a.magnitude.unit
@@ -218,20 +302,9 @@ def calculate_phase_magnitude_imbalance(
     # 5. Arithmetic mean magnitude calculation
     mean_val = (val_a + val_b + val_c) / 3.0
 
-    # Evidence & Quality propagation
-    evidence = (
-        EvidenceClassification.CALCULATED
-        if all(
-            p.magnitude.evidence in (EvidenceClassification.MEASURED, EvidenceClassification.CALCULATED)
-            for p in (p_a, p_b, p_c)
-        )
-        else EvidenceClassification.MODELED
-    )
-    quality = (
-        MeasurementQuality.SUSPECT
-        if any(p.magnitude.quality == MeasurementQuality.SUSPECT for p in (p_a, p_b, p_c))
-        else MeasurementQuality.GOOD
-    )
+    # Conservative evidence & quality propagation (never upgrade INFERRED/UNKNOWN/BAD/OOR/CAL_EXPIRED)
+    evidence = _propagate_evidence([p_a.magnitude.evidence, p_b.magnitude.evidence, p_c.magnitude.evidence])
+    quality = _propagate_quality([p_a.magnitude.quality, p_b.magnitude.quality, p_c.magnitude.quality])
 
     # Provenance dictionaries
     prov_base = {
@@ -435,42 +508,97 @@ def calculate_symmetrical_components(
         )
         return None, issues
 
-    # 3. Unit and timestamp consistency
-    ts_a = three_phase.phase_a.timestamp
-    ts_b = three_phase.phase_b.timestamp
-    ts_c = three_phase.phase_c.timestamp
+    # 3. Phasor angle unit, convention, quality, and timestamp consistency validation
+    phases_named = [
+        ("Phase A", three_phase.phase_a),
+        ("Phase B", three_phase.phase_b),
+        ("Phase C", three_phase.phase_c),
+    ]
 
-    if ts_a is None or ts_b is None or ts_c is None:
+    # Angle unit check: must explicitly declare degrees (never assume degrees for radians/missing/unknown)
+    for p_name, pq in phases_named:
+        ang_unit = (pq.angle_deg.unit or "").strip().lower() if pq.angle_deg is not None else ""
+        if ang_unit not in _ALLOWED_ANGLE_DEG_UNITS:
+            issues.append(
+                ProcessingIssue(
+                    stage=stage_name,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_UNSUPPORTED_ANGLE_UNIT,
+                    message=(
+                        f"{p_name} phasor angle declares unsupported or missing unit '{pq.angle_deg.unit if pq.angle_deg else ''}'. "
+                        f"Expected degrees ({sorted(_ALLOWED_ANGLE_DEG_UNITS)})."
+                    ),
+                    field_name=f"{quantity_type.lower()}_angle_unit",
+                    timestamp=ts,
+                )
+            )
+            return None, issues
+
+    # Angle convention consistency across all three phases
+    conventions = {pq.angle_convention for _, pq in phases_named}
+    if len(conventions) > 1 or PhasorAngleConvention.COSINE_REFERENCE not in conventions:
         issues.append(
             ProcessingIssue(
                 stage=stage_name,
                 severity=IssueSeverity.CRITICAL,
-                code=ERR_MISSING_TIMESTAMP,
-                message="Missing phase timestamp. Cannot compute symmetrical components without synchronized timing.",
-                field_name=f"{quantity_type.lower()}_timestamp",
+                code=ERR_INVALID_PHASOR_CONVENTION,
+                message=(
+                    f"Inconsistent or unsupported phasor angle conventions across phases: "
+                    f"{[pq.angle_convention.value for _, pq in phases_named]}."
+                ),
+                field_name=f"{quantity_type.lower()}_angle_convention",
                 timestamp=ts,
             )
         )
         return None, issues
 
-    if ts_a.tzinfo is None or ts_b.tzinfo is None or ts_c.tzinfo is None:
-        issues.append(
-            ProcessingIssue(
-                stage=stage_name,
-                severity=IssueSeverity.CRITICAL,
-                code="ERR_TIMEZONE_NAIVE",
-                message="Phase timestamps must be timezone-aware (strictly UTC).",
-                field_name=f"{quantity_type.lower()}_timestamp",
-                timestamp=ts,
-            )
-        )
-        return None, issues
-
-    max_ts_diff = max(
-        abs((ts_a - ts_b).total_seconds()),
-        abs((ts_b - ts_c).total_seconds()),
-        abs((ts_a - ts_c).total_seconds()),
+    # Reject unusable magnitude or angle qualities
+    q_pairs: List[Tuple[str, MeasurementQuality]] = []
+    for p_name, pq in phases_named:
+        q_pairs.append((f"{p_name} magnitude", pq.magnitude.quality))
+        if pq.angle_deg is not None:
+            q_pairs.append((f"{p_name} angle", pq.angle_deg.quality))
+    q_issue = _check_unusable_quality(
+        q_pairs,
+        stage_name=stage_name,
+        field_name=f"{quantity_type.lower()}_phasors",
+        timestamp=ts,
     )
+    if q_issue is not None:
+        issues.append(q_issue)
+        return None, issues
+
+    # Timestamp checks: magnitude AND angle timestamps must be present, timezone-aware, and synchronized (<= 1.0 s)
+    all_ts: List[datetime] = []
+    for p_name, pq in phases_named:
+        for t_label, t_val in [(f"{p_name} magnitude", pq.magnitude.timestamp), (f"{p_name} angle", pq.angle_deg.timestamp if pq.angle_deg else None)]:
+            if t_val is None:
+                issues.append(
+                    ProcessingIssue(
+                        stage=stage_name,
+                        severity=IssueSeverity.CRITICAL,
+                        code=ERR_MISSING_TIMESTAMP,
+                        message=f"Missing timestamp for {t_label}. Cannot compute symmetrical components without synchronized timing.",
+                        field_name=f"{quantity_type.lower()}_timestamp",
+                        timestamp=ts,
+                    )
+                )
+                return None, issues
+            if t_val.tzinfo is None or t_val.tzinfo.utcoffset(t_val) is None:
+                issues.append(
+                    ProcessingIssue(
+                        stage=stage_name,
+                        severity=IssueSeverity.CRITICAL,
+                        code="ERR_TIMEZONE_NAIVE",
+                        message=f"Timestamp for {t_label} must be timezone-aware (strictly UTC).",
+                        field_name=f"{quantity_type.lower()}_timestamp",
+                        timestamp=ts,
+                    )
+                )
+                return None, issues
+            all_ts.append(t_val)
+
+    max_ts_diff = max(abs((t1 - t2).total_seconds()) for i, t1 in enumerate(all_ts) for t2 in all_ts[i + 1 :])
     if max_ts_diff > 1.0:
         issues.append(
             ProcessingIssue(
@@ -572,22 +700,17 @@ def calculate_symmetrical_components(
     mag_1 = abs(x1)
     mag_2 = abs(x2)
 
-    evidence = (
-        EvidenceClassification.CALCULATED
-        if all(
-            p.evidence in (EvidenceClassification.MEASURED, EvidenceClassification.CALCULATED)
-            for p in (three_phase.phase_a, three_phase.phase_b, three_phase.phase_c)
-        )
-        else EvidenceClassification.MODELED
-    )
-    quality = (
-        MeasurementQuality.SUSPECT
-        if any(
-            p.quality == MeasurementQuality.SUSPECT
-            for p in (three_phase.phase_a, three_phase.phase_b, three_phase.phase_c)
-        )
-        else MeasurementQuality.GOOD
-    )
+    ev_list: List[EvidenceClassification] = []
+    qual_list: List[MeasurementQuality] = []
+    for _, pq in phases_named:
+        ev_list.append(pq.magnitude.evidence)
+        qual_list.append(pq.magnitude.quality)
+        if pq.angle_deg is not None:
+            ev_list.append(pq.angle_deg.evidence)
+            qual_list.append(pq.angle_deg.quality)
+
+    evidence = _propagate_evidence(ev_list)
+    quality = _propagate_quality(qual_list)
 
     cp_0 = ComplexPhasor.from_complex(x0, unit=unit)
     cp_1 = ComplexPhasor.from_complex(x1, unit=unit)
@@ -882,41 +1005,83 @@ def calculate_transformer_derating(
             )
 
         if mean_i <= 0.0 or i_max <= 0.0:
-            derate_pu = 1.0
-            is_derated = False
-        else:
-            # Conductor-current throughput constraint: k_derate = mean_i / max(Ia, Ib, Ic)
-            derate_pu = min(1.0, mean_i / i_max)
-            is_derated = derate_pu < 0.999
+            # S-08: Indeterminate 0/0 conductor throughput ratio — return UNKNOWN with warning
+            issues.append(
+                ProcessingIssue(
+                    stage=stage_name,
+                    severity=IssueSeverity.WARNING,
+                    code=WARN_ZERO_MEAN_MAGNITUDE,
+                    message=(
+                        "All-zero phase currents encountered (mean=0.0 A, max=0.0 A). "
+                        "Conductor throughput derating ratio (mean / max) is indeterminate; "
+                        "returning UNKNOWN rather than assuming 1.0 pu."
+                    ),
+                    field_name="derating_factor",
+                    timestamp=ts,
+                )
+            )
+            return (
+                DeratingAssessmentResult(
+                    derating_factor_pu=None,
+                    method_applied=DeratingMethod.MAX_PHASE_CURRENT_CAPACITY,
+                    is_derated=False,
+                    status="UNKNOWN",
+                    applicability_notes=(
+                        "Phase currents are all zero; conductor throughput derating ratio cannot be "
+                        "established without nonzero reference current."
+                    ),
+                    limitations="Indeterminate ratio 0 / 0; does not assert a verified derating factor.",
+                    engineering_recommendations=recs,
+                ),
+                issues,
+            )
 
-        # Conservative evidence propagation (F-07)
-        ev_inputs = []
-        qual_inputs = []
+        # Conductor-current throughput constraint: k_derate = mean_i / max(Ia, Ib, Ic)
+        derate_pu = min(1.0, mean_i / i_max)
+        is_derated = derate_pu < 0.999
+
+        # Conservative evidence & quality propagation (S-06 / F-07)
+        ev_inputs: List[EvidenceClassification] = []
+        qual_inputs: List[MeasurementQuality] = []
         if current_three_phase is not None:
             ev_inputs.extend([
-                current_three_phase.phase_a.evidence,
-                current_three_phase.phase_b.evidence,
-                current_three_phase.phase_c.evidence,
+                current_three_phase.phase_a.magnitude.evidence,
+                current_three_phase.phase_b.magnitude.evidence,
+                current_three_phase.phase_c.magnitude.evidence,
             ])
             qual_inputs.extend([
-                current_three_phase.phase_a.quality,
-                current_three_phase.phase_b.quality,
-                current_three_phase.phase_c.quality,
+                current_three_phase.phase_a.magnitude.quality,
+                current_three_phase.phase_b.magnitude.quality,
+                current_three_phase.phase_c.magnitude.quality,
             ])
         elif current_imbalance is not None:
             ev_inputs.append(current_imbalance.mean_magnitude.evidence)
             qual_inputs.append(current_imbalance.mean_magnitude.quality)
 
-        derate_evidence = (
-            EvidenceClassification.MODELED
-            if any(e == EvidenceClassification.MODELED for e in ev_inputs)
-            else EvidenceClassification.CALCULATED
+        # Reject unusable qualities before producing any derating factor
+        dq_issue = _check_unusable_quality(
+            [(f"current_input_{idx}", q) for idx, q in enumerate(qual_inputs)],
+            stage_name=stage_name,
+            field_name="derating_factor",
+            timestamp=ts,
         )
-        derate_quality = (
-            MeasurementQuality.SUSPECT
-            if any(q == MeasurementQuality.SUSPECT for q in qual_inputs)
-            else MeasurementQuality.GOOD
-        )
+        if dq_issue is not None:
+            issues.append(dq_issue)
+            return (
+                DeratingAssessmentResult(
+                    derating_factor_pu=None,
+                    method_applied=DeratingMethod.MAX_PHASE_CURRENT_CAPACITY,
+                    is_derated=False,
+                    status="UNKNOWN",
+                    applicability_notes="Current inputs carry unusable quality; derating factor withheld.",
+                    limitations="Invalid or untrusted current telemetry cannot produce a derating recommendation.",
+                    engineering_recommendations=recs,
+                ),
+                issues,
+            )
+
+        derate_evidence = _propagate_evidence(ev_inputs)
+        derate_quality = _propagate_quality(qual_inputs)
 
         meas_derate = Measurement(
             value=derate_pu,

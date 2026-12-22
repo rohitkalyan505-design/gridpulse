@@ -17,7 +17,10 @@ from scientific.validation.rules import (
     FlatlineThreshold,
     GenericSanityLimits,
     MeasurementType,
+    RAW_STATUS_FLAG_MAP,
+    UNIT_NORMALIZATION_TO_CANONICAL,
     ValidationConfig,
+    normalize_value_to_canonical,
 )
 
 __all__ = [
@@ -35,4 +38,7 @@ __all__ = [
     "DEFAULT_FLATLINE_THRESHOLDS",
     "ALLOWED_UNITS_BY_TYPE",
     "CHANNEL_TAG_ALIASES",
+    "UNIT_NORMALIZATION_TO_CANONICAL",
+    "RAW_STATUS_FLAG_MAP",
+    "normalize_value_to_canonical",
 ]

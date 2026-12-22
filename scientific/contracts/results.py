@@ -46,9 +46,23 @@ class ValidationSummary:
     bad_records: int
     missing_records: int
     dropped_records: int
+    out_of_range_records: int = 0
+    calibration_expired_records: int = 0
 
     def __post_init__(self) -> None:
-        if self.total_records < 0 or self.valid_records < 0:
+        if any(
+            c < 0
+            for c in (
+                self.total_records,
+                self.valid_records,
+                self.suspect_records,
+                self.bad_records,
+                self.missing_records,
+                self.dropped_records,
+                self.out_of_range_records,
+                self.calibration_expired_records,
+            )
+        ):
             raise ValueError("Record counts cannot be negative.")
 
 
@@ -342,6 +356,8 @@ class ScientificRunResult:
                 "bad_records": self.validation_summary.bad_records,
                 "missing_records": self.validation_summary.missing_records,
                 "dropped_records": self.validation_summary.dropped_records,
+                "out_of_range_records": self.validation_summary.out_of_range_records,
+                "calibration_expired_records": self.validation_summary.calibration_expired_records,
             },
             "electrical_features": (
                 {

@@ -21,8 +21,66 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from scientific.contracts.enums import EvidenceClassification, IssueSeverity, MeasurementQuality
-from scientific.contracts.issues import ProcessingIssue
+from scientific.contracts.issues import ERR_CALIBRATION_EXPIRED, ERR_INVALID_INPUT_QUALITY, ProcessingIssue
 from scientific.contracts.measurement import Measurement
+
+_UNUSABLE_QUALITIES = frozenset({
+    MeasurementQuality.BAD,
+    MeasurementQuality.OUT_OF_RANGE,
+    MeasurementQuality.MISSING,
+    MeasurementQuality.CALIBRATION_EXPIRED,
+})
+
+
+def _propagate_evidence(evidences: List[EvidenceClassification]) -> EvidenceClassification:
+    """
+    Conservative evidence propagation lattice for deterministic feature calculations:
+    - Any UNKNOWN  -> UNKNOWN (never upgrade UNKNOWN)
+    - Else INFERRED -> INFERRED (never upgrade INFERRED to MODELED/CALCULATED)
+    - Else MODELED  -> MODELED (never upgrade MODELED to CALCULATED)
+    - Else (MEASURED / CALCULATED) -> CALCULATED
+    """
+    if any(e == EvidenceClassification.UNKNOWN for e in evidences):
+        return EvidenceClassification.UNKNOWN
+    if any(e == EvidenceClassification.INFERRED for e in evidences):
+        return EvidenceClassification.INFERRED
+    if any(e == EvidenceClassification.MODELED for e in evidences):
+        return EvidenceClassification.MODELED
+    return EvidenceClassification.CALCULATED
+
+
+def _check_input_quality(
+    inputs: List[Tuple[str, Measurement[float]]],
+    field_name: str,
+    timestamp: datetime,
+) -> Tuple[Optional[MeasurementQuality], List[ProcessingIssue]]:
+    """Checks input measurement qualities; rejects unusable inputs and propagates SUSPECT."""
+    issues: List[ProcessingIssue] = []
+    has_suspect = False
+    for label, meas in inputs:
+        if meas.quality in _UNUSABLE_QUALITIES or meas.evidence == EvidenceClassification.UNKNOWN:
+            code = (
+                ERR_CALIBRATION_EXPIRED
+                if meas.quality == MeasurementQuality.CALIBRATION_EXPIRED
+                else ("ERR_INSUFFICIENT_TELEMETRY" if meas.quality == MeasurementQuality.MISSING else ERR_INVALID_INPUT_QUALITY)
+            )
+            issues.append(
+                ProcessingIssue(
+                    stage="features",
+                    severity=IssueSeverity.WARNING if meas.quality == MeasurementQuality.MISSING else IssueSeverity.CRITICAL,
+                    code=code,
+                    message=(
+                        f"Cannot compute {field_name}: input '{label}' has "
+                        f"quality={meas.quality.value}, evidence={meas.evidence.value}."
+                    ),
+                    field_name=field_name,
+                    timestamp=timestamp,
+                )
+            )
+            return None, issues
+        if meas.quality == MeasurementQuality.SUSPECT:
+            has_suspect = True
+    return (MeasurementQuality.SUSPECT if has_suspect else MeasurementQuality.GOOD), issues
 
 
 # Canonical near-zero threshold for apparent power, defined in canonical kVA:
@@ -108,6 +166,12 @@ def calculate_apparent_power(
         )
         return None, issues
 
+    # 1b. Quality Check (reject BAD / OUT_OF_RANGE / CALIBRATION_EXPIRED / MISSING / UNKNOWN)
+    quality, q_issues = _check_input_quality([("p", p), ("q", q)], "apparent_power", timestamp)
+    if quality is None:
+        issues.extend(q_issues)
+        return None, issues
+
     # 2. Non-Finite Checks
     if not math.isfinite(p.value) or not math.isfinite(q.value):
         issues.append(
@@ -163,11 +227,6 @@ def calculate_apparent_power(
     # 4. Deterministic Calculation: S = sqrt(P² + Q²)
     s_val = math.sqrt(p_val * p_val + q_val * q_val)
 
-    # Propagate quality: SUSPECT if either input is SUSPECT, else GOOD
-    quality = MeasurementQuality.GOOD
-    if p.quality == MeasurementQuality.SUSPECT or q.quality == MeasurementQuality.SUSPECT:
-        quality = MeasurementQuality.SUSPECT
-
     provenance_meta = {
         "formula_id": "APPARENT_POWER_FROM_P_Q",
         "equation": "sqrt(P^2 + Q^2)",
@@ -182,7 +241,7 @@ def calculate_apparent_power(
     measurement = Measurement(
         value=s_val,
         unit=out_unit,
-        evidence=EvidenceClassification.CALCULATED,
+        evidence=_propagate_evidence([p.evidence, q.evidence]),
         quality=quality,
         timestamp=timestamp,
         metadata=provenance_meta,
@@ -242,6 +301,12 @@ def calculate_power_factor(
                 timestamp=calc_ts,
             )
         )
+        return None, issues
+
+    # 1b. Quality Check
+    quality, q_issues = _check_input_quality([("p", p), ("s", s)], "power_factor", calc_ts)
+    if quality is None:
+        issues.extend(q_issues)
         return None, issues
 
     # 2. Non-Finite Check
@@ -332,11 +397,6 @@ def calculate_power_factor(
     # If within floating-point tolerance of unity (e.g. 1.0000000000001), exact-clamp to 1.0
     pf_val = max(min(raw_pf, 1.0), -1.0)
 
-    # Quality propagation
-    quality = MeasurementQuality.GOOD
-    if p.quality == MeasurementQuality.SUSPECT or s.quality == MeasurementQuality.SUSPECT:
-        quality = MeasurementQuality.SUSPECT
-
     provenance_meta = {
         "formula_id": "POWER_FACTOR_FROM_P_S",
         "equation": "P / S",
@@ -354,7 +414,7 @@ def calculate_power_factor(
     measurement = Measurement(
         value=pf_val,
         unit="ratio",
-        evidence=EvidenceClassification.CALCULATED,
+        evidence=_propagate_evidence([p.evidence, s.evidence]),
         quality=quality,
         timestamp=calc_ts,
         metadata=provenance_meta,
@@ -405,6 +465,12 @@ def calculate_three_phase_average_voltage(
         )
         return None, issues
 
+    # Quality check
+    quality, q_issues = _check_input_quality([("va", va), ("vb", vb), ("vc", vc)], "average_phase_voltage", timestamp)
+    if quality is None:
+        issues.extend(q_issues)
+        return None, issues
+
     # Non-finite check
     if not (math.isfinite(va.value) and math.isfinite(vb.value) and math.isfinite(vc.value)):
         issues.append(
@@ -435,10 +501,6 @@ def calculate_three_phase_average_voltage(
 
     v_avg = (va.value + vb.value + vc.value) / 3.0
 
-    quality = MeasurementQuality.GOOD
-    if any(m.quality == MeasurementQuality.SUSPECT for m in (va, vb, vc)):
-        quality = MeasurementQuality.SUSPECT
-
     provenance_meta = {
         "formula_id": "AVERAGE_PHASE_VOLTAGE_3P",
         "equation": "(V_A + V_B + V_C) / 3",
@@ -455,7 +517,7 @@ def calculate_three_phase_average_voltage(
     measurement = Measurement(
         value=v_avg,
         unit=va.unit,
-        evidence=EvidenceClassification.CALCULATED,
+        evidence=_propagate_evidence([va.evidence, vb.evidence, vc.evidence]),
         quality=quality,
         timestamp=timestamp,
         metadata=provenance_meta,
@@ -506,6 +568,12 @@ def calculate_three_phase_average_current(
         )
         return None, issues
 
+    # Quality check
+    quality, q_issues = _check_input_quality([("ia", ia), ("ib", ib), ("ic", ic)], "average_phase_current", timestamp)
+    if quality is None:
+        issues.extend(q_issues)
+        return None, issues
+
     # Non-finite check
     if not (math.isfinite(ia.value) and math.isfinite(ib.value) and math.isfinite(ic.value)):
         issues.append(
@@ -536,10 +604,6 @@ def calculate_three_phase_average_current(
 
     i_avg = (ia.value + ib.value + ic.value) / 3.0
 
-    quality = MeasurementQuality.GOOD
-    if any(m.quality == MeasurementQuality.SUSPECT for m in (ia, ib, ic)):
-        quality = MeasurementQuality.SUSPECT
-
     provenance_meta = {
         "formula_id": "AVERAGE_PHASE_CURRENT_3P",
         "equation": "(I_A + I_B + I_C) / 3",
@@ -556,7 +620,7 @@ def calculate_three_phase_average_current(
     measurement = Measurement(
         value=i_avg,
         unit=ia.unit,
-        evidence=EvidenceClassification.CALCULATED,
+        evidence=_propagate_evidence([ia.evidence, ib.evidence, ic.evidence]),
         quality=quality,
         timestamp=timestamp,
         metadata=provenance_meta,

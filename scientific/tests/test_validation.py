@@ -558,5 +558,304 @@ class TestDataValidationRules(unittest.TestCase):
         self.assertTrue(any(i.code == "WARN_FLATLINE_DETECTED" for i in issues))
 
 
+class TestStage2ValidationHardening(unittest.TestCase):
+    """Stage 2 regression tests covering S-02 (units), S-03 (voltage semantics), and S-04 (data quality)."""
+
+    def setUp(self):
+        self.asset_id = "TX-STAGE2-001"
+        self.asset_spec = TransformerAssetSpec(
+            asset_id=self.asset_id,
+            rated_power_kva=500.0,
+            primary_voltage_v=11000.0,
+            secondary_voltage_v=433.0,
+            rated_frequency_hz=50.0,
+            phases=3,
+            cooling_type=CoolingType.ONAN,
+            winding_material=WindingMaterial.COPPER,
+            insulation_class=InsulationClass.CLASS_A_105,
+        )
+        self.validator = TelemetryValidator(asset_spec=self.asset_spec)
+        self.ts = datetime(2026, 10, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    # --- S-02: Unit-aware validation ---
+    def test_s02_valid_w_ma_va_kv_and_pf_percent_normalized(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[
+                RawTelemetryReading("active_power", 150000.0, "W", self.ts),
+                RawTelemetryReading("current_a", 60000.0, "mA", self.ts),
+                RawTelemetryReading("apparent_power", 160000.0, "VA", self.ts),
+                RawTelemetryReading("voltage_ab", 0.433, "kV", self.ts),
+                RawTelemetryReading("power_factor", 95.0, "percent", self.ts),
+            ],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        r = vb.records[0]
+        self.assertEqual(r.active_power_kw.quality, MeasurementQuality.GOOD)
+        self.assertAlmostEqual(r.active_power_kw.value, 150.0)
+        self.assertEqual(r.active_power_kw.unit, "kW")
+        self.assertEqual(r.active_power_kw.metadata["original_value"], 150000.0)
+        self.assertEqual(r.active_power_kw.metadata["original_unit"], "W")
+
+        self.assertEqual(r.current_a.quality, MeasurementQuality.GOOD)
+        self.assertAlmostEqual(r.current_a.value, 60.0)
+        self.assertEqual(r.current_a.unit, "A")
+
+        self.assertEqual(r.apparent_power_kva.quality, MeasurementQuality.GOOD)
+        self.assertAlmostEqual(r.apparent_power_kva.value, 160.0)
+        self.assertEqual(r.apparent_power_kva.unit, "kVA")
+
+        self.assertEqual(r.voltage_ab.quality, MeasurementQuality.GOOD)
+        self.assertAlmostEqual(r.voltage_ab.value, 433.0)
+        self.assertEqual(r.voltage_ab.unit, "V")
+
+        self.assertEqual(r.power_factor.quality, MeasurementQuality.GOOD)
+        self.assertAlmostEqual(r.power_factor.value, 0.95)
+        self.assertEqual(r.power_factor.unit, "ratio")
+        self.assertFalse(any(i.severity == IssueSeverity.CRITICAL for i in issues))
+
+    def test_s02_extreme_mw_and_pf_percent_over_100_rejected(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[
+                RawTelemetryReading("active_power", 120.0, "MW", self.ts),  # 120,000 kW > 100,000 kW
+                RawTelemetryReading("power_factor", 105.0, "percent", self.ts),  # 1.05 > 1.0
+            ],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        self.assertEqual(vb.records[0].active_power_kw.quality, MeasurementQuality.OUT_OF_RANGE)
+        self.assertEqual(vb.records[0].active_power_kw.evidence, EvidenceClassification.UNKNOWN)
+        self.assertEqual(vb.records[0].power_factor.quality, MeasurementQuality.BAD)
+        self.assertTrue(any(i.code == "ERR_SANITY_LIMIT_EXCEEDED" for i in issues))
+        self.assertTrue(any(i.code == "ERR_POWER_FACTOR_OUT_OF_BOUNDS" for i in issues))
+
+    def test_s02_missing_unit_rejected_without_guessing(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[RawTelemetryReading("power_factor", 0.95, "", self.ts)],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        self.assertEqual(vb.records[0].power_factor.quality, MeasurementQuality.BAD)
+        self.assertIsNone(vb.records[0].power_factor.value)
+        self.assertTrue(any(i.code == "ERR_MISSING_UNIT" for i in issues))
+
+    def test_s02_no_asset_spec_reports_limitation(self):
+        val_no_spec = TelemetryValidator(asset_spec=None)
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[RawTelemetryReading("voltage_a", 230.0, "V", self.ts)],
+        )
+        _, issues = val_no_spec.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        self.assertTrue(any(i.code == "INFO_ASSET_SPEC_UNAVAILABLE" for i in issues))
+
+    # --- S-03: Voltage measurement semantics ---
+    def test_s03_line_to_line_not_aliased_to_phase_to_neutral(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[
+                RawTelemetryReading("v_ab", 433.0, "V", self.ts),
+                RawTelemetryReading("v_bc", 432.0, "V", self.ts),
+                RawTelemetryReading("v_ca", 434.0, "V", self.ts),
+            ],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        r = vb.records[0]
+        # Line-to-line populated properly
+        self.assertEqual(r.voltage_ab.value, 433.0)
+        self.assertEqual(r.voltage_bc.value, 432.0)
+        self.assertEqual(r.voltage_ca.value, 434.0)
+        self.assertEqual(r.voltage_ab.quality, MeasurementQuality.GOOD)
+        # Phase-to-neutral MUST remain MISSING (no aliasing or reconstruction)
+        self.assertEqual(r.voltage_a.quality, MeasurementQuality.MISSING)
+        self.assertIsNone(r.voltage_a.value)
+        self.assertFalse(any(i.code == "OPERATIONAL_LIMIT_VOLTAGE_EXCURSION" for i in issues))
+
+    def test_s03_mixed_phase_and_line_voltage_emits_warning_and_stays_separate(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[
+                RawTelemetryReading("v_an", 250.0, "V", self.ts),
+                RawTelemetryReading("v_ab", 433.0, "V", self.ts),
+            ],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        self.assertEqual(vb.records[0].voltage_a.value, 250.0)
+        self.assertEqual(vb.records[0].voltage_ab.value, 433.0)
+        self.assertTrue(any(i.code == "WARN_MIXED_VOLTAGE_SEMANTICS" for i in issues))
+
+    def test_s03_severe_phase_sag_uses_explicit_base(self):
+        # 180 V phase-to-neutral on 433 V LL system (base = 250 V, lower = 225 V) -> excursion warning
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[RawTelemetryReading("v_an", 180.0, "V", self.ts)],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        self.assertEqual(vb.records[0].voltage_a.quality, MeasurementQuality.GOOD)
+        self.assertTrue(any(i.code == "OPERATIONAL_LIMIT_VOLTAGE_EXCURSION" for i in issues))
+
+    # --- S-04: Duplicates, flatline gaps, missing aggregates, OOR summary, status flags, calibration ---
+    def test_s04_out_of_range_not_counted_as_valid(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[RawTelemetryReading("voltage_a", 250000.0, "V", self.ts)],
+        )
+        vb, _ = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        self.assertEqual(vb.validation_summary.valid_records, 0)
+        self.assertEqual(vb.validation_summary.out_of_range_records, 1)
+
+    def test_s04_missing_aggregate_channels_emit_issues(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[RawTelemetryReading("voltage_a", 240.0, "V", self.ts)],
+        )
+        _, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        missing_fields = {i.field_name for i in issues if i.code == "INFO_MISSING_TELEMETRY"}
+        self.assertIn("VOLTAGE_AVG", missing_fields)
+        self.assertIn("CURRENT_AVG", missing_fields)
+        self.assertIn("APPARENT_POWER", missing_fields)
+
+    def test_s04_raw_status_flag_unknown_and_calibration_expired(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[
+                RawTelemetryReading("voltage_a", 240.0, "V", self.ts, raw_status_flag="MYSTERY_FLAG"),
+                RawTelemetryReading("voltage_b", 240.0, "V", self.ts, raw_status_flag="CAL_EXPIRED"),
+                RawTelemetryReading("voltage_c", 240.0, "V", self.ts, raw_status_flag="BAD"),
+            ],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        r = vb.records[0]
+        self.assertEqual(r.voltage_a.quality, MeasurementQuality.SUSPECT)
+        self.assertEqual(r.voltage_a.metadata["raw_status_flag"], "MYSTERY_FLAG")
+        self.assertTrue(any(i.code == "WARN_UNKNOWN_RAW_STATUS_FLAG" for i in issues))
+
+        self.assertEqual(r.voltage_b.quality, MeasurementQuality.CALIBRATION_EXPIRED)
+        self.assertEqual(r.voltage_b.evidence, EvidenceClassification.UNKNOWN)
+        self.assertTrue(any(i.code == "ERR_CALIBRATION_EXPIRED" for i in issues))
+
+        self.assertEqual(r.voltage_c.quality, MeasurementQuality.BAD)
+        self.assertIsNone(r.voltage_c.value)
+
+    def test_s04_conflicting_duplicate_mixed_none_and_unit_traceability(self):
+        rec = RawTelemetryRecord(
+            asset_id=self.asset_id,
+            timestamp=self.ts,
+            readings=[
+                RawTelemetryReading("voltage_a", 240.0, "V", self.ts),
+                RawTelemetryReading("voltage_a", None, "V", self.ts),
+                RawTelemetryReading("voltage_b", 230.0, "V", self.ts),
+                RawTelemetryReading("voltage_b", 230.0, "kV", self.ts),
+            ],
+        )
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, [rec]))
+        self.assertEqual(vb.records[0].voltage_a.quality, MeasurementQuality.SUSPECT)
+        self.assertEqual(len(vb.records[0].voltage_a.metadata.get("conflicting_readings", [])), 2)
+        self.assertEqual(vb.records[0].voltage_b.quality, MeasurementQuality.SUSPECT)
+        self.assertGreaterEqual(len([i for i in issues if i.code == "WARN_DUPLICATE_CONFLICTING"]), 2)
+
+    def test_s04_flatline_resets_across_gap(self):
+        # 3 readings at 0,60,120s + 1 hour gap + 3 readings at 3720,3780,3840s -> max streak is 3 (< 5)
+        offsets = [0, 60, 120, 3720, 3780, 3840]
+        records = [
+            RawTelemetryRecord(
+                asset_id=self.asset_id,
+                timestamp=datetime(2026, 10, 1, 12, 0, 0, tzinfo=timezone.utc)
+                + __import__("datetime").timedelta(seconds=off),
+                readings=[
+                    RawTelemetryReading(
+                        "voltage_a",
+                        235.0,
+                        "V",
+                        datetime(2026, 10, 1, 12, 0, 0, tzinfo=timezone.utc)
+                        + __import__("datetime").timedelta(seconds=off),
+                    )
+                ],
+            )
+            for off in offsets
+        ]
+        vb, issues = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, records))
+        self.assertFalse(any(i.code == "WARN_FLATLINE_DETECTED" for i in issues))
+        self.assertTrue(all(r.voltage_a.quality == MeasurementQuality.GOOD for r in vb.records))
+
+    def test_s04_flatline_breaks_on_bad_out_of_range_and_unknown_status(self):
+        # 4 valid OK + 1 BAD + 4 valid OK -> streak never reaches 5
+        flags_bad = ["OK", "OK", "OK", "OK", "BAD", "OK", "OK", "OK", "OK"]
+        recs_bad = [
+            RawTelemetryRecord(
+                asset_id=self.asset_id,
+                timestamp=datetime(2026, 10, 1, 12, i, 0, tzinfo=timezone.utc),
+                readings=[
+                    RawTelemetryReading(
+                        "voltage_a",
+                        235.0,
+                        "V",
+                        datetime(2026, 10, 1, 12, i, 0, tzinfo=timezone.utc),
+                        raw_status_flag=flag,
+                    )
+                ],
+            )
+            for i, flag in enumerate(flags_bad)
+        ]
+        vb_bad, issues_bad = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, recs_bad))
+        self.assertFalse(any(i.code == "WARN_FLATLINE_DETECTED" for i in issues_bad))
+        self.assertEqual(vb_bad.records[4].voltage_a.quality, MeasurementQuality.BAD)
+        self.assertEqual(vb_bad.records[8].voltage_a.quality, MeasurementQuality.GOOD)
+
+        # OUT_OF_RANGE and unknown flag between repeated readings also break streak
+        for mid_flag, expected_q in (("OUT_OF_RANGE", MeasurementQuality.OUT_OF_RANGE), ("UNKNOWN_FLAG", MeasurementQuality.SUSPECT)):
+            flags_mid = ["OK", "OK", "OK", "OK", mid_flag, "OK", "OK", "OK", "OK"]
+            recs_mid = [
+                RawTelemetryRecord(
+                    asset_id=self.asset_id,
+                    timestamp=datetime(2026, 10, 1, 13, i, 0, tzinfo=timezone.utc),
+                    readings=[
+                        RawTelemetryReading(
+                            "voltage_a",
+                            235.0,
+                            "V",
+                            datetime(2026, 10, 1, 13, i, 0, tzinfo=timezone.utc),
+                            raw_status_flag=flag,
+                        )
+                    ],
+                )
+                for i, flag in enumerate(flags_mid)
+            ]
+            vb_mid, issues_mid = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, recs_mid))
+            self.assertFalse(any(i.code == "WARN_FLATLINE_DETECTED" for i in issues_mid))
+            self.assertEqual(vb_mid.records[4].voltage_a.quality, expected_q)
+
+        # Valid streak of 5 AFTER an invalid reading DOES trigger flatline
+        flags_after = ["OK", "BAD", "OK", "OK", "OK", "OK", "OK"]
+        recs_after = [
+            RawTelemetryRecord(
+                asset_id=self.asset_id,
+                timestamp=datetime(2026, 10, 1, 14, i, 0, tzinfo=timezone.utc),
+                readings=[
+                    RawTelemetryReading(
+                        "voltage_a",
+                        235.0,
+                        "V",
+                        datetime(2026, 10, 1, 14, i, 0, tzinfo=timezone.utc),
+                        raw_status_flag=flag,
+                    )
+                ],
+            )
+            for i, flag in enumerate(flags_after)
+        ]
+        vb_after, issues_after = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, recs_after))
+        self.assertTrue(any(i.code == "WARN_FLATLINE_DETECTED" for i in issues_after))
+        self.assertEqual(vb_after.records[6].voltage_a.quality, MeasurementQuality.SUSPECT)
+
+
 if __name__ == "__main__":
     unittest.main()
