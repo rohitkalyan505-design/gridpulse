@@ -75,6 +75,19 @@ CANONICAL_UNITS: Dict[str, UnitMetadata] = {
 }
 
 
+def is_finite_real(value: Any) -> bool:
+    """
+    Returns True iff value is a non-bool int or float convertible to a finite float.
+    Safely catches OverflowError for oversized integers.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class Measurement(Generic[T]):
     """
@@ -98,10 +111,10 @@ class Measurement(Generic[T]):
         # Validate timestamp is timezone-aware strictly UTC (offset == 0)
         _validate_strict_utc_timestamp(self.timestamp, "Measurement timestamp")
 
-        # Validate numeric values (reject booleans, NaN, and +/- infinity)
+        # Validate numeric values (reject booleans, NaN, +/- infinity, and overflowing integers)
         if isinstance(self.value, bool):
             raise ValueError(f"Measurement value must not be a boolean, got {self.value!r}.")
-        if isinstance(self.value, (int, float)) and not math.isfinite(self.value):
+        if isinstance(self.value, (int, float)) and not is_finite_real(self.value):
             raise ValueError(f"Measurement numeric value must be finite, got {self.value!r}.")
 
         # Enforce missing-data representation contract

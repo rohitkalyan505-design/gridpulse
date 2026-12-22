@@ -34,7 +34,7 @@ from scientific.contracts.issues import (
     ERR_UNVALIDATED_THERMAL_PARAMETERS,
     ProcessingIssue,
 )
-from scientific.contracts.measurement import Measurement
+from scientific.contracts.measurement import Measurement, is_finite_real
 from scientific.contracts.results import (
     ElectricalFeaturesResult,
     ThermalIntervalResult,
@@ -189,7 +189,7 @@ class ThermalModelParameters:
                         field_name=p.parameter_name,
                     )
                 )
-            if isinstance(p.value, bool) or not isinstance(p.value, (int, float)) or not math.isfinite(p.value):
+            if not is_finite_real(p.value):
                 issues.append(
                     ProcessingIssue(
                         stage=stage,
@@ -214,10 +214,8 @@ class ThermalModelParameters:
         tau_w = self.time_constant_winding_hours.value
         tau_o = self.time_constant_oil_hours.value
         if (
-            not isinstance(tau_w, bool)
-            and not isinstance(tau_o, bool)
-            and math.isfinite(tau_w)
-            and math.isfinite(tau_o)
+            is_finite_real(tau_w)
+            and is_finite_real(tau_o)
             and tau_w > 0.0
             and tau_o > 0.0
             and tau_w >= tau_o
@@ -237,7 +235,7 @@ class ThermalModelParameters:
 
         # Validate standard-specific exponent ranges (skip if non-finite already reported)
         y_val = self.winding_exponent_y.value
-        if not isinstance(y_val, bool) and isinstance(y_val, (int, float)) and math.isfinite(y_val):
+        if is_finite_real(y_val):
             if model_standard == ThermalModelStandard.IEEE:
                 # IEEE winding exponent y_ieee (standard symbol m) in K^(2y): typical 0.8, valid range [0.5, 1.2]
                 if not (0.5 <= y_val <= 1.2):
@@ -305,7 +303,7 @@ class ThermalModelParameters:
                         field_name="reference_life_hours",
                     )
                 )
-            elif isinstance(ref_p.value, bool) or not isinstance(ref_p.value, (int, float)) or not math.isfinite(ref_p.value) or ref_p.value <= 0.0:
+            elif not is_finite_real(ref_p.value) or ref_p.value <= 0.0:
                 issues.append(
                     ProcessingIssue(
                         stage=stage,

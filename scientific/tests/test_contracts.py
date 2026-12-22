@@ -743,6 +743,29 @@ class TestStep31CoreContractHardening(unittest.TestCase):
         self.assertIsNone(d["issues"][0]["timestamp"])
         self.assertEqual(d["issues"][1]["timestamp"], self.utc.isoformat())
 
+    def test_i01_measurement_rejects_oversized_integers_and_booleans_with_value_error(self):
+        # Oversized positive and negative integers raise ValueError (never uncaught OverflowError)
+        for bad_val in (10**400, -(10**400), True, False, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError, msg=f"Measurement value={type(bad_val).__name__}"):
+                Measurement(
+                    value=bad_val,
+                    unit="kW",
+                    evidence=EvidenceClassification.MEASURED,
+                    quality=MeasurementQuality.GOOD,
+                    timestamp=self.utc,
+                )
+
+        # Valid ordinary integer and float values remain accepted unchanged
+        for good_val in (0, 42, -10, 0.0, 123.45, 1e308):
+            m = Measurement(
+                value=good_val,
+                unit="kW",
+                evidence=EvidenceClassification.MEASURED,
+                quality=MeasurementQuality.GOOD,
+                timestamp=self.utc,
+            )
+            self.assertEqual(m.value, good_val)
+
 
 if __name__ == "__main__":
     unittest.main()

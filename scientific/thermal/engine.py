@@ -44,7 +44,12 @@ from scientific.contracts.issues import (
     WARN_TELEMETRY_GAP,
     WARN_UNCONFIGURED_REFERENCE_LIFE,
 )
-from scientific.contracts.measurement import CANONICAL_UNITS, Measurement, _validate_strict_utc_timestamp
+from scientific.contracts.measurement import (
+    CANONICAL_UNITS,
+    Measurement,
+    _validate_strict_utc_timestamp,
+    is_finite_real,
+)
 from scientific.contracts.results import (
     ThermalIntervalResult,
     ThermalStateResult,
@@ -76,6 +81,7 @@ STAGE_NAME = "thermal_analysis_engine"
 ERR_INVALID_ASSET_ID = "ERR_INVALID_ASSET_ID"
 ERR_INVALID_CONTINUITY_TOLERANCE = "ERR_INVALID_CONTINUITY_TOLERANCE"
 WARN_THERMAL_SERIES_LENGTH_MISMATCH = "WARN_THERMAL_SERIES_LENGTH_MISMATCH"
+ERR_THERMAL_NUMERICAL_OVERFLOW = "ERR_THERMAL_NUMERICAL_OVERFLOW"
 
 _QUALITY_RANK: Dict[MeasurementQuality, int] = {
     MeasurementQuality.GOOD: 0,
@@ -124,12 +130,7 @@ def _is_usable_scalar_temperature(raw_value: Any) -> bool:
     Rejects None, bool, non-numeric types (e.g., str, complex), NaN, +/-Inf,
     and integers that overflow float conversion.
     """
-    if raw_value is None or isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-        return False
-    try:
-        return math.isfinite(float(raw_value))
-    except OverflowError:
-        return False
+    return is_finite_real(raw_value)
 
 
 def _validate_thermal_timestamp(
@@ -610,12 +611,7 @@ class ThermalCalculationEngine:
                 step_issues.append(bad_load_issue)
                 all_issues.append(bad_load_issue)
                 loading_quality = load_meas.quality
-            elif (
-                isinstance(load_meas.value, bool)
-                or not isinstance(load_meas.value, (int, float))
-                or not math.isfinite(load_meas.value)
-                or load_meas.value < 0.0
-            ):
+            elif not is_finite_real(load_meas.value) or load_meas.value < 0.0:
                 inv_load_issue = ProcessingIssue(
                     stage=STAGE_NAME,
                     severity=IssueSeverity.CRITICAL,
@@ -699,6 +695,8 @@ class ThermalCalculationEngine:
                 is_chronology_break = False
 
             # Check thermal state initialization at sample k (initial step OR immediately after a severed state)
+            oil_init_overflow_logged = False
+            hs_init_overflow_logged = False
             if k == 0 or prev_step_severed:
                 if k == 0:
                     # Initial step: strictly validate prior state (causality, finiteness, quality, evidence)
@@ -757,12 +755,7 @@ class ThermalCalculationEngine:
                                 ("hot_spot_temp_c", prior.hot_spot_temp_c),
                             ):
                                 if abs_m is not None:
-                                    if (
-                                        abs_m.value is None
-                                        or isinstance(abs_m.value, bool)
-                                        or not isinstance(abs_m.value, (int, float))
-                                        or not math.isfinite(abs_m.value)
-                                    ):
+                                    if abs_m.value is None or not is_finite_real(abs_m.value):
                                         prior_valid = False
                                         prior_reject_reason = f"prior '{abs_label}' has non-finite or invalid value {abs_m.value!r}"
                                         break
@@ -787,11 +780,7 @@ class ThermalCalculationEngine:
                                     prior_valid = False
                                     prior_reject_reason = f"prior '{rise_label}' is missing"
                                     break
-                                if (
-                                    isinstance(rise_m.value, bool)
-                                    or not isinstance(rise_m.value, (int, float))
-                                    or not math.isfinite(rise_m.value)
-                                ):
+                                if not is_finite_real(rise_m.value):
                                     prior_valid = False
                                     prior_reject_reason = f"prior '{rise_label}' has non-finite or invalid value {rise_m.value!r}"
                                     break
@@ -856,13 +845,47 @@ class ThermalCalculationEngine:
 
                 # Direct measurements at k=0 or post-gap recovery can establish thermal rise
                 if delta_oil_prev is None and has_oil_sensor and amb_meas is not None:
-                    delta_oil_prev = float(raw_oil) - amb_meas.value
-                    prev_step_oil_quality = MeasurementQuality.GOOD
-                    prev_step_oil_evidence = EvidenceClassification.MODELED
+                    init_oil_rise = float(raw_oil) - amb_meas.value
+                    if math.isfinite(init_oil_rise):
+                        delta_oil_prev = init_oil_rise
+                        prev_step_oil_quality = MeasurementQuality.GOOD
+                        prev_step_oil_evidence = EvidenceClassification.MODELED
+                    else:
+                        oil_init_overflow_logged = True
+                        num_issue = ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                            message=(
+                                f"Top-oil rise initialization overflowed at {ts_k.isoformat()} "
+                                f"(raw_oil={raw_oil!r}, ambient={amb_meas.value!r})."
+                            ),
+                            field_name="top_oil_rise_k",
+                            timestamp=ts_k,
+                        )
+                        step_issues.append(num_issue)
+                        all_issues.append(num_issue)
                 if delta_hs_prev is None and has_hs_sensor and has_oil_sensor:
-                    delta_hs_prev = float(raw_hs) - float(raw_oil)
-                    prev_step_hs_quality = MeasurementQuality.GOOD
-                    prev_step_hs_evidence = EvidenceClassification.MODELED
+                    init_hs_rise = float(raw_hs) - float(raw_oil)
+                    if math.isfinite(init_hs_rise):
+                        delta_hs_prev = init_hs_rise
+                        prev_step_hs_quality = MeasurementQuality.GOOD
+                        prev_step_hs_evidence = EvidenceClassification.MODELED
+                    else:
+                        hs_init_overflow_logged = True
+                        num_issue = ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                            message=(
+                                f"Hot-spot gradient initialization overflowed at {ts_k.isoformat()} "
+                                f"(raw_hs={raw_hs!r}, raw_oil={raw_oil!r})."
+                            ),
+                            field_name="hot_spot_rise_k",
+                            timestamp=ts_k,
+                        )
+                        step_issues.append(num_issue)
+                        all_issues.append(num_issue)
 
                 # If hot-spot cannot be initialized from sensor or valid prior state, quarantine explicitly
                 if delta_hs_prev is None and not has_hs_sensor:
@@ -885,6 +908,7 @@ class ThermalCalculationEngine:
             # ------------------------------------------------------------------
             # 3.1 Top-Oil Temperature and Rise Resolution
             # ------------------------------------------------------------------
+            step_numerical_error = oil_init_overflow_logged or hs_init_overflow_logged
             top_oil_temp: Optional[Measurement[float]] = None
             top_oil_rise: Optional[Measurement[float]] = None
 
@@ -898,32 +922,69 @@ class ThermalCalculationEngine:
                 )
                 if amb_meas is not None:
                     rise_val = float(raw_oil) - amb_meas.value
-                    top_oil_rise = Measurement(
-                        value=rise_val,
-                        unit="K",
-                        evidence=EvidenceClassification.CALCULATED,
-                        quality=MeasurementQuality.GOOD,
-                        timestamp=ts_k,
-                    )
+                    if math.isfinite(rise_val):
+                        top_oil_rise = Measurement(
+                            value=rise_val,
+                            unit="K",
+                            evidence=EvidenceClassification.CALCULATED,
+                            quality=MeasurementQuality.GOOD,
+                            timestamp=ts_k,
+                        )
+                    else:
+                        top_oil_rise = None
+                        step_numerical_error = True
+                        if not oil_init_overflow_logged:
+                            num_issue = ProcessingIssue(
+                                stage=STAGE_NAME,
+                                severity=IssueSeverity.CRITICAL,
+                                code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                                message=(
+                                    f"Calculated top-oil rise overflowed at {ts_k.isoformat()} "
+                                    f"(raw_oil={raw_oil!r}, ambient={amb_meas.value!r})."
+                                ),
+                                field_name="top_oil_rise_k",
+                                timestamp=ts_k,
+                            )
+                            step_issues.append(num_issue)
+                            all_issues.append(num_issue)
                 else:
                     top_oil_rise = None
             elif delta_oil_prev is not None and parameters_valid and amb_meas is not None:
                 # Modeled/inferred top-oil state (propagates prior evidence and quality conservatively)
-                oil_ev = _modeled_output_evidence(prev_step_oil_evidence)
-                top_oil_rise = Measurement(
-                    value=delta_oil_prev,
-                    unit="K",
-                    evidence=oil_ev,
-                    quality=prev_step_oil_quality,
-                    timestamp=ts_k,
-                )
-                top_oil_temp = Measurement(
-                    value=amb_meas.value + delta_oil_prev,
-                    unit="°C",
-                    evidence=oil_ev,
-                    quality=prev_step_oil_quality,
-                    timestamp=ts_k,
-                )
+                oil_temp_val = amb_meas.value + delta_oil_prev
+                if math.isfinite(oil_temp_val) and math.isfinite(delta_oil_prev):
+                    oil_ev = _modeled_output_evidence(prev_step_oil_evidence)
+                    top_oil_rise = Measurement(
+                        value=delta_oil_prev,
+                        unit="K",
+                        evidence=oil_ev,
+                        quality=prev_step_oil_quality,
+                        timestamp=ts_k,
+                    )
+                    top_oil_temp = Measurement(
+                        value=oil_temp_val,
+                        unit="°C",
+                        evidence=oil_ev,
+                        quality=prev_step_oil_quality,
+                        timestamp=ts_k,
+                    )
+                else:
+                    top_oil_temp = None
+                    top_oil_rise = None
+                    step_numerical_error = True
+                    num_issue = ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                        message=(
+                            f"Modeled top-oil temperature overflowed at {ts_k.isoformat()} "
+                            f"(ambient={amb_meas.value!r}, top_oil_rise={delta_oil_prev!r})."
+                        ),
+                        field_name="top_oil_temp_c",
+                        timestamp=ts_k,
+                    )
+                    step_issues.append(num_issue)
+                    all_issues.append(num_issue)
             else:
                 top_oil_temp = None
                 top_oil_rise = None
@@ -944,19 +1005,37 @@ class ThermalCalculationEngine:
                 )
                 if top_oil_temp is not None:
                     hs_gradient = float(raw_hs) - top_oil_temp.value
-                    # Never upgrade MODELED/INFERRED top-oil into CALCULATED/MODELED gradient
-                    grad_evidence = (
-                        EvidenceClassification.CALCULATED
-                        if top_oil_temp.evidence == EvidenceClassification.MEASURED
-                        else _modeled_output_evidence(top_oil_temp.evidence)
-                    )
-                    hot_spot_rise = Measurement(
-                        value=hs_gradient,
-                        unit="K",
-                        evidence=grad_evidence,
-                        quality=top_oil_temp.quality,
-                        timestamp=ts_k,
-                    )
+                    if math.isfinite(hs_gradient):
+                        # Never upgrade MODELED/INFERRED top-oil into CALCULATED/MODELED gradient
+                        grad_evidence = (
+                            EvidenceClassification.CALCULATED
+                            if top_oil_temp.evidence == EvidenceClassification.MEASURED
+                            else _modeled_output_evidence(top_oil_temp.evidence)
+                        )
+                        hot_spot_rise = Measurement(
+                            value=hs_gradient,
+                            unit="K",
+                            evidence=grad_evidence,
+                            quality=top_oil_temp.quality,
+                            timestamp=ts_k,
+                        )
+                    else:
+                        hot_spot_rise = None
+                        step_numerical_error = True
+                        if not hs_init_overflow_logged:
+                            num_issue = ProcessingIssue(
+                                stage=STAGE_NAME,
+                                severity=IssueSeverity.CRITICAL,
+                                code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                                message=(
+                                    f"Calculated hot-spot gradient overflowed at {ts_k.isoformat()} "
+                                    f"(raw_hs={raw_hs!r}, top_oil={top_oil_temp.value!r})."
+                                ),
+                                field_name="hot_spot_rise_k",
+                                timestamp=ts_k,
+                            )
+                            step_issues.append(num_issue)
+                            all_issues.append(num_issue)
                     # Check physical sensor inversion
                     if float(raw_hs) < top_oil_temp.value:
                         inv_issue = ProcessingIssue(
@@ -976,33 +1055,54 @@ class ThermalCalculationEngine:
                     hot_spot_rise = None
             elif delta_hs_prev is not None and parameters_valid and top_oil_temp is not None:
                 # Modeled/inferred hot-spot state (conservative worst quality and evidence)
-                hs_q = _worst_quality(prev_step_hs_quality, top_oil_temp.quality)
-                hs_ev = _modeled_output_evidence(_worst_evidence(prev_step_hs_evidence, top_oil_temp.evidence))
-                hot_spot_rise = Measurement(
-                    value=delta_hs_prev,
-                    unit="K",
-                    evidence=hs_ev,
-                    quality=hs_q,
-                    timestamp=ts_k,
-                )
-                hot_spot_temp = Measurement(
-                    value=top_oil_temp.value + delta_hs_prev,
-                    unit="°C",
-                    evidence=hs_ev,
-                    quality=hs_q,
-                    timestamp=ts_k,
-                )
+                hs_temp_val = top_oil_temp.value + delta_hs_prev
+                if math.isfinite(hs_temp_val) and math.isfinite(delta_hs_prev):
+                    hs_q = _worst_quality(prev_step_hs_quality, top_oil_temp.quality)
+                    hs_ev = _modeled_output_evidence(_worst_evidence(prev_step_hs_evidence, top_oil_temp.evidence))
+                    hot_spot_rise = Measurement(
+                        value=delta_hs_prev,
+                        unit="K",
+                        evidence=hs_ev,
+                        quality=hs_q,
+                        timestamp=ts_k,
+                    )
+                    hot_spot_temp = Measurement(
+                        value=hs_temp_val,
+                        unit="°C",
+                        evidence=hs_ev,
+                        quality=hs_q,
+                        timestamp=ts_k,
+                    )
+                else:
+                    hot_spot_temp = None
+                    hot_spot_rise = None
+                    step_numerical_error = True
+                    num_issue = ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                        message=(
+                            f"Modeled hot-spot temperature overflowed at {ts_k.isoformat()} "
+                            f"(top_oil={top_oil_temp.value!r}, hot_spot_rise={delta_hs_prev!r})."
+                        ),
+                        field_name="hot_spot_temp_c",
+                        timestamp=ts_k,
+                    )
+                    step_issues.append(num_issue)
+                    all_issues.append(num_issue)
             else:
                 hot_spot_temp = None
                 hot_spot_rise = None
 
-            is_quarantined = hot_spot_temp is None
+            is_quarantined = (hot_spot_temp is None or step_numerical_error)
 
             # ------------------------------------------------------------------
             # 3.3 Independent Degradation Rates (F_AA and V)
             # ------------------------------------------------------------------
             faa_meas: Optional[Measurement[float]] = None
             v_meas: Optional[Measurement[float]] = None
+            faa_err: Optional[ProcessingIssue] = None
+            v_err: Optional[ProcessingIssue] = None
             faa_ref_t: Optional[float] = None
             v_ref_t: Optional[float] = None
 
@@ -1057,13 +1157,25 @@ class ThermalCalculationEngine:
             # ------------------------------------------------------------------
             # 3.4 Forward-Interval Loss-of-Life Contribution
             # ------------------------------------------------------------------
+            selected_aging_failed = aging_standard_valid and (
+                (faa_err is not None) if aging_standard == AgingStandardPreference.IEEE else (v_err is not None)
+            )
+            if selected_aging_failed:
+                is_quarantined = True
+
             interval_lol_meas: Optional[Measurement[float]] = None
             ts_end = (
                 timestamps[k + 1]
                 if (k < n_samples - 1 and timestamps[k + 1] is not None)
                 else ts_k
             )
-            step_continuity_break = (is_gap or is_chronology_break or not loading_valid)
+            step_continuity_break = (
+                is_gap
+                or is_chronology_break
+                or not loading_valid
+                or step_numerical_error
+                or selected_aging_failed
+            )
 
             if k < n_samples - 1:
                 # Forward interval [t_k, t_{k+1}) requires valid aging standard, continuous chronology, and valid loading
@@ -1071,21 +1183,41 @@ class ThermalCalculationEngine:
                     selected_rate = faa_meas if aging_standard == AgingStandardPreference.IEEE else v_meas
                     if selected_rate is not None and selected_rate.value is not None:
                         lol_increment = selected_rate.value * dt_k_hours
-                        interval_lol_meas = Measurement(
-                            value=lol_increment,
-                            unit="h",
-                            evidence=selected_rate.evidence,
-                            quality=selected_rate.quality,
-                            timestamp=ts_k,
-                        )
+                        if math.isfinite(lol_increment):
+                            interval_lol_meas = Measurement(
+                                value=lol_increment,
+                                unit="h",
+                                evidence=selected_rate.evidence,
+                                quality=selected_rate.quality,
+                                timestamp=ts_k,
+                            )
+                        else:
+                            step_numerical_error = True
+                            is_quarantined = True
+                            step_continuity_break = True
+                            has_incomplete_interval = True
+                            interval_lol_meas = None
+                            num_issue = ProcessingIssue(
+                                stage=STAGE_NAME,
+                                severity=IssueSeverity.CRITICAL,
+                                code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                                message=(
+                                    f"Forward-interval equivalent aging overflowed at {ts_k.isoformat()} "
+                                    f"(rate={selected_rate.value!r}, duration_hours={dt_k_hours!r})."
+                                ),
+                                field_name="equivalent_aging_hours",
+                                timestamp=ts_k,
+                            )
+                            step_issues.append(num_issue)
+                            all_issues.append(num_issue)
                     else:
                         has_incomplete_interval = True
                 else:
                     has_incomplete_interval = True
             else:
-                # Final sample: contributes zero duration only when loading/standard/hot-spot are valid;
-                # missing or invalid loading marks integration incomplete without fabricating 0.0 h GOOD aging.
-                if not loading_valid:
+                # Final sample: contributes zero duration only when loading/standard/hot-spot/numerics are valid;
+                # missing, invalid, or overflowed steps mark integration incomplete without fabricating 0.0 h aging.
+                if not loading_valid or step_numerical_error or selected_aging_failed:
                     has_incomplete_interval = True
                     interval_lol_meas = None
                 elif not aging_standard_valid or hot_spot_temp is None:
@@ -1111,93 +1243,142 @@ class ThermalCalculationEngine:
             )
 
             # ------------------------------------------------------------------
-            # 3.5 State Propagation for Next Step k+1
+            # 3.5 State Propagation for Next Step k+1 (atomic; overflow-safe)
             # ------------------------------------------------------------------
             if k < n_samples - 1:
                 if not step_continuity_break and parameters_valid and loading_valid and k_loading is not None:
-                    # Evaluate ultimate rises under verified loading k_loading
-                    if model_standard == ThermalModelStandard.IEEE:
-                        oil_u = calculate_ieee_ultimate_top_oil_rise(
-                            k_loading,
-                            parameters.rated_top_oil_rise_k.value,
-                            parameters.loss_ratio_r.value,
-                            parameters.oil_exponent_x.value,
-                        )
-                        hs_u = calculate_ieee_ultimate_hot_spot_rise(
-                            k_loading,
-                            parameters.rated_hot_spot_rise_k.value,
-                            parameters.winding_exponent_y.value,
-                        )
-                    else:
-                        oil_u = calculate_iec_ultimate_top_oil_rise(
-                            k_loading,
-                            parameters.rated_top_oil_rise_k.value,
-                            parameters.loss_ratio_r.value,
-                            parameters.oil_exponent_x.value,
-                        )
-                        if parameters.rated_hot_spot_rise_k is not None:
-                            rated_hs = parameters.rated_hot_spot_rise_k.value
+                    # Compute next state into locals first so any failure severs BOTH oil & hot-spot atomically.
+                    try:
+                        if model_standard == ThermalModelStandard.IEEE:
+                            oil_u = calculate_ieee_ultimate_top_oil_rise(
+                                k_loading,
+                                parameters.rated_top_oil_rise_k.value,
+                                parameters.loss_ratio_r.value,
+                                parameters.oil_exponent_x.value,
+                            )
+                            hs_u = calculate_ieee_ultimate_hot_spot_rise(
+                                k_loading,
+                                parameters.rated_hot_spot_rise_k.value,
+                                parameters.winding_exponent_y.value,
+                            )
                         else:
-                            rated_hs = parameters.hot_spot_factor_h.value * parameters.winding_to_oil_gradient_g.value
-                        hs_u = calculate_iec_ultimate_hot_spot_rise(
-                            k_loading,
-                            rated_hs,
-                            parameters.winding_exponent_y.value,
-                        )
-
-                    # Current rises to propagate
-                    cur_oil_rise = top_oil_rise.value if top_oil_rise else delta_oil_prev
-                    cur_hs_rise = hot_spot_rise.value if hot_spot_rise else delta_hs_prev
-
-                    if cur_oil_rise is not None:
-                        delta_oil_prev = solve_exponential_recurrence(
-                            cur_oil_rise,
-                            oil_u,
-                            dt_k_hours,
-                            parameters.time_constant_oil_hours.value,
-                        )
-                        prev_step_oil_quality = (
-                            MeasurementQuality.SUSPECT
-                            if (loading_quality == MeasurementQuality.SUSPECT or (top_oil_rise and top_oil_rise.quality == MeasurementQuality.SUSPECT))
-                            else MeasurementQuality.GOOD
-                        )
-                        prev_step_oil_evidence = _modeled_output_evidence(
-                            _worst_evidence(
-                                top_oil_rise.evidence if top_oil_rise else prev_step_oil_evidence,
-                                load_meas.evidence,
+                            oil_u = calculate_iec_ultimate_top_oil_rise(
+                                k_loading,
+                                parameters.rated_top_oil_rise_k.value,
+                                parameters.loss_ratio_r.value,
+                                parameters.oil_exponent_x.value,
                             )
+                            if parameters.rated_hot_spot_rise_k is not None:
+                                rated_hs = parameters.rated_hot_spot_rise_k.value
+                            else:
+                                rated_hs = parameters.hot_spot_factor_h.value * parameters.winding_to_oil_gradient_g.value
+                                if not math.isfinite(rated_hs):
+                                    raise OverflowError(
+                                        f"IEC rated hot-spot rise (H * g) overflowed "
+                                        f"(H={parameters.hot_spot_factor_h.value!r}, "
+                                        f"g={parameters.winding_to_oil_gradient_g.value!r})."
+                                    )
+                            hs_u = calculate_iec_ultimate_hot_spot_rise(
+                                k_loading,
+                                rated_hs,
+                                parameters.winding_exponent_y.value,
+                            )
+
+                        # Current rises to propagate
+                        cur_oil_rise = top_oil_rise.value if top_oil_rise else delta_oil_prev
+                        cur_hs_rise = hot_spot_rise.value if hot_spot_rise else delta_hs_prev
+
+                        next_delta_oil: Optional[float] = None
+                        next_oil_quality = MeasurementQuality.GOOD
+                        next_oil_evidence = EvidenceClassification.MODELED
+                        if cur_oil_rise is not None:
+                            next_delta_oil = solve_exponential_recurrence(
+                                cur_oil_rise,
+                                oil_u,
+                                dt_k_hours,
+                                parameters.time_constant_oil_hours.value,
+                            )
+                            if not math.isfinite(next_delta_oil):
+                                raise OverflowError(f"Non-finite next top-oil rise ({next_delta_oil!r}).")
+                            next_oil_quality = (
+                                MeasurementQuality.SUSPECT
+                                if (loading_quality == MeasurementQuality.SUSPECT or (top_oil_rise and top_oil_rise.quality == MeasurementQuality.SUSPECT))
+                                else MeasurementQuality.GOOD
+                            )
+                            next_oil_evidence = _modeled_output_evidence(
+                                _worst_evidence(
+                                    top_oil_rise.evidence if top_oil_rise else prev_step_oil_evidence,
+                                    load_meas.evidence,
+                                )
+                            )
+
+                        next_delta_hs: Optional[float] = None
+                        next_hs_quality = MeasurementQuality.GOOD
+                        next_hs_evidence = EvidenceClassification.MODELED
+                        if cur_hs_rise is not None:
+                            next_delta_hs = solve_exponential_recurrence(
+                                cur_hs_rise,
+                                hs_u,
+                                dt_k_hours,
+                                parameters.time_constant_winding_hours.value,
+                            )
+                            if not math.isfinite(next_delta_hs):
+                                raise OverflowError(f"Non-finite next hot-spot rise ({next_delta_hs!r}).")
+                            next_hs_quality = (
+                                MeasurementQuality.SUSPECT
+                                if (loading_quality == MeasurementQuality.SUSPECT or (hot_spot_rise and hot_spot_rise.quality == MeasurementQuality.SUSPECT))
+                                else MeasurementQuality.GOOD
+                            )
+                            next_hs_evidence = _modeled_output_evidence(
+                                _worst_evidence(
+                                    hot_spot_rise.evidence if hot_spot_rise else prev_step_hs_evidence,
+                                    load_meas.evidence,
+                                )
+                            )
+
+                        delta_oil_prev = next_delta_oil
+                        delta_hs_prev = next_delta_hs
+                        prev_step_oil_quality = next_oil_quality
+                        prev_step_hs_quality = next_hs_quality
+                        prev_step_oil_evidence = next_oil_evidence
+                        prev_step_hs_evidence = next_hs_evidence
+                        prev_step_severed = False
+                    except (OverflowError, ValueError) as ex:
+                        num_issue = ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.CRITICAL,
+                            code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                            message=(
+                                f"Thermal solver numerical failure at {ts_k.isoformat()}: {ex}. "
+                                f"Step quarantined and thermal state severed."
+                            ),
+                            field_name="thermal_state_propagation",
+                            timestamp=ts_k,
                         )
-                    else:
+                        step_issues.append(num_issue)
+                        all_issues.append(num_issue)
                         delta_oil_prev = None
-                        prev_step_oil_quality = MeasurementQuality.GOOD
-                        prev_step_oil_evidence = EvidenceClassification.MODELED
-
-                    if cur_hs_rise is not None:
-                        delta_hs_prev = solve_exponential_recurrence(
-                            cur_hs_rise,
-                            hs_u,
-                            dt_k_hours,
-                            parameters.time_constant_winding_hours.value,
-                        )
-                        prev_step_hs_quality = (
-                            MeasurementQuality.SUSPECT
-                            if (loading_quality == MeasurementQuality.SUSPECT or (hot_spot_rise and hot_spot_rise.quality == MeasurementQuality.SUSPECT))
-                            else MeasurementQuality.GOOD
-                        )
-                        prev_step_hs_evidence = _modeled_output_evidence(
-                            _worst_evidence(
-                                hot_spot_rise.evidence if hot_spot_rise else prev_step_hs_evidence,
-                                load_meas.evidence,
-                            )
-                        )
-                    else:
                         delta_hs_prev = None
+                        prev_step_oil_quality = MeasurementQuality.GOOD
                         prev_step_hs_quality = MeasurementQuality.GOOD
+                        prev_step_oil_evidence = EvidenceClassification.MODELED
                         prev_step_hs_evidence = EvidenceClassification.MODELED
-
-                    prev_step_severed = False
+                        prev_step_severed = True
+                        step_numerical_error = True
+                        is_quarantined = True
+                        step_continuity_break = True
+                        has_incomplete_interval = True
+                        interval_lol_meas = None
+                        forward_result = ThermalIntervalResult(
+                            timestamp_start=ts_k,
+                            timestamp_end=ts_end,
+                            duration_hours=dt_k_hours,
+                            equivalent_aging_hours=None,
+                            is_continuity_break=True,
+                            is_quarantined=True,
+                        )
                 else:
-                    # Continuity gap, chronology break, missing/invalid loading, or unvalidated parameters severs state
+                    # Continuity gap, chronology break, missing/invalid loading, numerical failure, or unvalidated parameters severs state
                     delta_oil_prev = None
                     delta_hs_prev = None
                     prev_step_oil_quality = MeasurementQuality.GOOD
@@ -1333,10 +1514,11 @@ class ThermalCalculationEngine:
             for sr in step_results:
                 sr.issues.append(inc_issue)
         else:
-            # Sum up valid intervals (propagating worst quality conservatively)
+            # Sum up valid intervals (propagating worst quality conservatively; guarding overflow)
             total_eq_hours = 0.0
             cum_evidence = EvidenceClassification.CALCULATED
             cum_quality = MeasurementQuality.SUSPECT if batch_has_suspect else MeasurementQuality.GOOD
+            cum_overflow = False
             for sr in step_results:
                 if (
                     sr.forward_interval_result
@@ -1344,66 +1526,104 @@ class ThermalCalculationEngine:
                     and sr.forward_interval_result.equivalent_aging_hours.value is not None
                 ):
                     eq_m = sr.forward_interval_result.equivalent_aging_hours
-                    total_eq_hours += eq_m.value
+                    next_total = total_eq_hours + eq_m.value
+                    if not math.isfinite(next_total):
+                        cum_overflow = True
+                        break
+                    total_eq_hours = next_total
                     cum_evidence = _worst_evidence(cum_evidence, eq_m.evidence)
                     if eq_m.quality == MeasurementQuality.SUSPECT:
                         cum_quality = MeasurementQuality.SUSPECT
 
-            cum_lol_meas = Measurement(
-                value=total_eq_hours,
-                unit="h",
-                evidence=cum_evidence,
-                quality=cum_quality,
-                timestamp=timestamps[-1],
-            )
+            if cum_overflow:
+                is_complete = False
+                cum_lol_meas = None
+                lol_percent_meas = None
+                ov_issue = ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                    message="Cumulative equivalent aging hours overflowed IEEE 754 float range.",
+                    field_name="cumulative_aging_hours",
+                    timestamp=timestamps[-1],
+                )
+                all_issues.append(ov_issue)
+                for sr in step_results:
+                    sr.issues.append(ov_issue)
+            else:
+                cum_lol_meas = Measurement(
+                    value=total_eq_hours,
+                    unit="h",
+                    evidence=cum_evidence,
+                    quality=cum_quality,
+                    timestamp=timestamps[-1],
+                )
 
-            # Normalization against validated reference life
-            if parameters is not None and parameters.reference_life_hours is not None:
-                ref_p = parameters.reference_life_hours
-                if (
-                    ref_p.is_approved_for_high_consequence()
-                    and ref_p.applicable_asset_id == validated_asset_id
-                    and not isinstance(ref_p.value, bool)
-                    and math.isfinite(ref_p.value)
-                    and ref_p.value > 0.0
-                ):
-                    ref_life_val = float(ref_p.value)
-                    pct_val = (total_eq_hours / ref_life_val) * 100.0
-                    lol_percent_meas = Measurement(
-                        value=pct_val,
-                        unit="%",
-                        evidence=cum_evidence,
-                        quality=cum_quality,
-                        timestamp=timestamps[-1],
-                    )
+                # Normalization against validated reference life
+                if parameters is not None and parameters.reference_life_hours is not None:
+                    ref_p = parameters.reference_life_hours
+                    if (
+                        ref_p.is_approved_for_high_consequence()
+                        and ref_p.applicable_asset_id == validated_asset_id
+                        and is_finite_real(ref_p.value)
+                        and ref_p.value > 0.0
+                    ):
+                        ref_life_val = float(ref_p.value)
+                        try:
+                            pct_val = (total_eq_hours / ref_life_val) * 100.0
+                            if not math.isfinite(pct_val):
+                                raise OverflowError("Non-finite loss-of-life percentage.")
+                            lol_percent_meas = Measurement(
+                                value=pct_val,
+                                unit="%",
+                                evidence=cum_evidence,
+                                quality=cum_quality,
+                                timestamp=timestamps[-1],
+                            )
+                        except (OverflowError, ZeroDivisionError):
+                            lol_percent_meas = None
+                            pct_issue = ProcessingIssue(
+                                stage=STAGE_NAME,
+                                severity=IssueSeverity.CRITICAL,
+                                code=ERR_THERMAL_NUMERICAL_OVERFLOW,
+                                message=(
+                                    f"Loss-of-life percentage overflowed "
+                                    f"(cumulative={total_eq_hours!r} h, reference_life={ref_life_val!r} h)."
+                                ),
+                                field_name="loss_of_life_percent",
+                                timestamp=timestamps[-1],
+                            )
+                            all_issues.append(pct_issue)
+                            for sr in step_results:
+                                sr.issues.append(pct_issue)
+                    else:
+                        ref_issue = ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.WARNING,
+                            code=WARN_UNCONFIGURED_REFERENCE_LIFE,
+                            message=(
+                                "Reference life parameter is unverified or has unapproved source class. "
+                                "Loss-of-life percentage will remain UNKNOWN."
+                            ),
+                            field_name="loss_of_life_percent",
+                        )
+                        all_issues.append(ref_issue)
+                        for sr in step_results:
+                            sr.issues.append(ref_issue)
                 else:
                     ref_issue = ProcessingIssue(
                         stage=STAGE_NAME,
                         severity=IssueSeverity.WARNING,
                         code=WARN_UNCONFIGURED_REFERENCE_LIFE,
                         message=(
-                            "Reference life parameter is unverified or has unapproved source class. "
-                            "Loss-of-life percentage will remain UNKNOWN."
+                            "No asset-specific reference insulation life configured. "
+                            "Universal 180,000-hour fallback is prohibited. Loss-of-life percentage is UNKNOWN."
                         ),
                         field_name="loss_of_life_percent",
                     )
                     all_issues.append(ref_issue)
                     for sr in step_results:
                         sr.issues.append(ref_issue)
-            else:
-                ref_issue = ProcessingIssue(
-                    stage=STAGE_NAME,
-                    severity=IssueSeverity.WARNING,
-                    code=WARN_UNCONFIGURED_REFERENCE_LIFE,
-                    message=(
-                        "No asset-specific reference insulation life configured. "
-                        "Universal 180,000-hour fallback is prohibited. Loss-of-life percentage is UNKNOWN."
-                    ),
-                    field_name="loss_of_life_percent",
-                )
-                all_issues.append(ref_issue)
-                for sr in step_results:
-                    sr.issues.append(ref_issue)
 
         # Update step results with cumulative batch values
         final_results: List[ThermalStateResult] = []

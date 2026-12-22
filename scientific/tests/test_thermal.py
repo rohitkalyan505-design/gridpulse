@@ -59,6 +59,7 @@ from scientific.thermal.contracts import (
 from scientific.thermal.engine import (
     ERR_INVALID_ASSET_ID,
     ERR_INVALID_CONTINUITY_TOLERANCE,
+    ERR_THERMAL_NUMERICAL_OVERFLOW,
     ThermalCalculationEngine,
     WARN_THERMAL_SERIES_LENGTH_MISMATCH,
 )
@@ -1866,6 +1867,467 @@ class TestStage342ThermalInputHardening(unittest.TestCase):
         prov_tol = res[0].calculation_provenance["continuity_tolerance_seconds"]
         self.assertEqual(prov_tol, 0.0)
         self.assertGreater(math.copysign(1.0, prov_tol), 0.0)
+
+
+class TestStage343SolverNumericalSafety(unittest.TestCase):
+    """Regression tests for Stage 3.4.3 (N-01 overflow safety, N-04 bool aging, N-07 direct domains)."""
+
+    def setUp(self):
+        self.engine = ThermalCalculationEngine()
+        self.t0 = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(hours=1)
+        self.t2 = self.t1 + timedelta(hours=1)
+
+    # --- N-04: Boolean and non-numeric rejection in both aging functions ---
+
+    def test_n04_rejects_booleans_and_non_finite_in_both_aging_functions(self):
+        bad_temps = [True, False, float("nan"), float("inf"), float("-inf"), "110.0", None, complex(110.0, 0.0), 10**400]
+        systems = [
+            InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            InsulationSystemType.NON_THERMALLY_UPGRADED_PAPER,
+        ]
+        for ins_sys in systems:
+            for fn in (calculate_ieee_aging_acceleration_factor, calculate_iec_relative_ageing_rate):
+                for bad in bad_temps:
+                    val, issue, _ = fn(bad, ins_sys)
+                    self.assertIsNone(val, msg=f"{fn.__name__}({bad!r}, {ins_sys}) should return None")
+                    self.assertIsNotNone(issue, msg=f"{fn.__name__}({bad!r}, {ins_sys}) should emit issue")
+                    self.assertEqual(issue.severity, IssueSeverity.CRITICAL)
+                    self.assertEqual(issue.code, ERR_UNSAFE_ARRHENIUS_EVALUATION)
+
+    def test_n04_accepts_valid_int_and_float_temperatures(self):
+        f_int, err1, _ = calculate_ieee_aging_acceleration_factor(110, InsulationSystemType.THERMALLY_UPGRADED_PAPER)
+        f_flt, err2, _ = calculate_ieee_aging_acceleration_factor(110.0, InsulationSystemType.THERMALLY_UPGRADED_PAPER)
+        self.assertIsNone(err1)
+        self.assertIsNone(err2)
+        self.assertAlmostEqual(f_int, 1.0, places=9)
+        self.assertEqual(f_int, f_flt)
+
+        v_int, err3, _ = calculate_iec_relative_ageing_rate(98, InsulationSystemType.NON_THERMALLY_UPGRADED_PAPER)
+        v_flt, err4, _ = calculate_iec_relative_ageing_rate(98.0, InsulationSystemType.NON_THERMALLY_UPGRADED_PAPER)
+        self.assertIsNone(err3)
+        self.assertIsNone(err4)
+        self.assertAlmostEqual(v_int, 1.0, places=9)
+        self.assertEqual(v_int, v_flt)
+
+    # --- N-07: Physical-domain validation in direct solver calls ---
+
+    def test_n07_top_oil_solvers_enforce_physical_domains(self):
+        for fn in (calculate_ieee_ultimate_top_oil_rise, calculate_iec_ultimate_top_oil_rise):
+            # Valid boundaries: k=0.0, r=0.0, large oil_exponent_x (no arbitrary upper limit)
+            self.assertAlmostEqual(fn(0.0, 55.0, 0.0, 0.8), 55.0, places=9)
+            self.assertAlmostEqual(fn(1.0, 55.0, 5.0, 5.0), 55.0, places=9)
+            self.assertAlmostEqual(fn(0.0, 55.0, 5.0, 0.8), 55.0 * ((1.0 / 6.0) ** 0.8), places=9)
+
+            # Negative loss ratio rejected (including previously allowed -0.5)
+            for bad_r in (-0.0001, -0.5, -1.0, -5.0, True, False, float("nan"), float("inf"), 10**400):
+                with self.assertRaises(ValueError, msg=f"{fn.__name__} r={bad_r!r}"):
+                    fn(1.0, 55.0, bad_r, 0.8)
+
+            # Zero and negative rated rise rejected
+            for bad_rise in (0.0, -55.0, True, False, float("nan"), float("inf"), "55"):
+                with self.assertRaises(ValueError, msg=f"{fn.__name__} rise={bad_rise!r}"):
+                    fn(1.0, bad_rise, 5.0, 0.8)
+
+            # Zero and negative oil exponent rejected
+            for bad_x in (0.0, -0.8, True, False, float("nan"), float("inf"), None):
+                with self.assertRaises(ValueError, msg=f"{fn.__name__} x={bad_x!r}"):
+                    fn(1.0, 55.0, 5.0, bad_x)
+
+            # Negative / bool / non-finite loading rejected
+            for bad_k in (-0.1, True, False, float("nan"), float("inf"), 10**400):
+                with self.assertRaises(ValueError, msg=f"{fn.__name__} k={bad_k!r}"):
+                    fn(bad_k, 55.0, 5.0, 0.8)
+
+    def test_n07_hot_spot_solvers_enforce_physical_domains_and_exponent_bounds(self):
+        # IEEE bounds: [0.5, 1.2]
+        self.assertEqual(calculate_ieee_ultimate_hot_spot_rise(0.0, 25.0, 0.5), 0.0)
+        self.assertAlmostEqual(calculate_ieee_ultimate_hot_spot_rise(1.2, 25.0, 1.2), 25.0 * (1.2 ** 2.4), places=9)
+        for bad_y in (0.0, -0.8, 0.49, 1.21, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"IEEE y={bad_y!r}"):
+                calculate_ieee_ultimate_hot_spot_rise(1.0, 25.0, bad_y)
+            # Validation MUST NOT be bypassed when k == 0.0
+            with self.assertRaises(ValueError, msg=f"IEEE k=0 y={bad_y!r}"):
+                calculate_ieee_ultimate_hot_spot_rise(0.0, 25.0, bad_y)
+        for bad_rise in (0.0, -25.0, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"IEEE k=0 rise={bad_rise!r}"):
+                calculate_ieee_ultimate_hot_spot_rise(0.0, bad_rise, 0.8)
+
+        # IEC bounds: [1.0, 2.2]
+        self.assertEqual(calculate_iec_ultimate_hot_spot_rise(0.0, 25.0, 1.0), 0.0)
+        self.assertAlmostEqual(calculate_iec_ultimate_hot_spot_rise(1.2, 25.0, 2.2), 25.0 * (1.2 ** 2.2), places=9)
+        for bad_y in (0.0, -1.3, 0.99, 2.21, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"IEC y={bad_y!r}"):
+                calculate_iec_ultimate_hot_spot_rise(1.0, 25.0, bad_y)
+            with self.assertRaises(ValueError, msg=f"IEC k=0 y={bad_y!r}"):
+                calculate_iec_ultimate_hot_spot_rise(0.0, 25.0, bad_y)
+        for bad_rise in (0.0, -25.0, True, False, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"IEC k=0 rise={bad_rise!r}"):
+                calculate_iec_ultimate_hot_spot_rise(0.0, bad_rise, 1.3)
+
+    def test_n07_exponential_recurrence_domains_and_valid_boundaries(self):
+        # Valid boundaries: dt=0, zero rise, negative anomalous rise, zero ultimate
+        self.assertEqual(solve_exponential_recurrence(20.0, 50.0, 0.0, 3.0), 20.0)
+        self.assertAlmostEqual(solve_exponential_recurrence(0.0, 0.0, 1.0, 3.0), 0.0, places=9)
+        self.assertTrue(math.isfinite(solve_exponential_recurrence(-5.0, 50.0, 1.0, 3.0)))
+        # Reject invalid domains / bool / non-finite / huge int
+        for bad in (
+            (True, 50.0, 1.0, 3.0),
+            (20.0, False, 1.0, 3.0),
+            (20.0, 50.0, -0.1, 3.0),
+            (20.0, 50.0, True, 3.0),
+            (20.0, 50.0, 1.0, 0.0),
+            (20.0, 50.0, 1.0, -3.0),
+            (20.0, 50.0, 1.0, False),
+            (float("nan"), 50.0, 1.0, 3.0),
+            (20.0, float("inf"), 1.0, 3.0),
+            (10**400, 50.0, 1.0, 3.0),
+        ):
+            with self.assertRaises(ValueError, msg=f"recurrence args={bad!r}"):
+                solve_exponential_recurrence(*bad)
+
+    # --- N-01: Overflow and non-finite numerical safety ---
+
+    def test_n01_direct_solver_overflow_raises_overflow_error(self):
+        with self.assertRaises(OverflowError):
+            calculate_ieee_ultimate_top_oil_rise(1e200, 55.0, 5.0, 0.8)
+        with self.assertRaises(OverflowError):
+            calculate_ieee_ultimate_top_oil_rise(2.0, 55.0, 5.0, 5000.0)
+        with self.assertRaises(OverflowError):
+            calculate_iec_ultimate_top_oil_rise(1e200, 55.0, 5.0, 0.8)
+        with self.assertRaises(OverflowError):
+            calculate_ieee_ultimate_hot_spot_rise(1e200, 25.0, 0.8)
+        with self.assertRaises(OverflowError):
+            calculate_iec_ultimate_hot_spot_rise(1e250, 25.0, 1.3)
+        with self.assertRaises(OverflowError):
+            calculate_ieee_ultimate_hot_spot_rise(2.0, 1e308, 0.8)
+
+    def test_n01_engine_quarantines_overflow_step_and_severs_state(self):
+        # Step 0 triggers overflow in propagation (k=1e200); Step 1 has NO direct sensors -> must stay quarantined
+        inp_no_sensor = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=[make_loading_record(1e200, self.t0), make_loading_record(1.0, self.t1)],
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0],
+            measured_top_oil_series=[85.0, None],
+            measured_hot_spot_series=[110.0, None],
+            continuity_tolerance_seconds=7200.0,
+        )
+        res, issues = self.engine.analyze_batch(inp_no_sensor)
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertTrue(res[0].is_continuity_break)
+        self.assertIsNone(res[0].forward_interval_result.equivalent_aging_hours)
+        self.assertTrue(res[0].forward_interval_result.is_quarantined)
+        # Valid direct sensor readings on step 0 are preserved
+        self.assertEqual(res[0].top_oil_temp_c.value, 85.0)
+        self.assertEqual(res[0].hot_spot_temp_c.value, 110.0)
+        # Step 1 does NOT inherit contaminated state
+        self.assertTrue(res[1].is_thermal_quarantined)
+        self.assertIsNone(res[1].hot_spot_temp_c)
+        self.assertFalse(res[0].is_integration_complete)
+        self.assertIsNone(res[0].cumulative_aging_hours)
+        ov = [i for i in issues if i.code == ERR_THERMAL_NUMERICAL_OVERFLOW]
+        self.assertEqual(len(ov), 1)
+        self.assertEqual(ov[0].severity, IssueSeverity.CRITICAL)
+        self.assertEqual(ov[0].timestamp, self.t0)
+
+        # Same overflow on step 0 followed by valid direct sensors on step 1 -> step 1 computes independently
+        inp_recovered = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=[make_loading_record(1e200, self.t0), make_loading_record(1.0, self.t1)],
+            thermal_parameters=make_valid_ieee_params("TX-01"),
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0],
+            measured_top_oil_series=[85.0, 86.0],
+            measured_hot_spot_series=[110.0, 111.0],
+            continuity_tolerance_seconds=7200.0,
+        )
+        res_rec, _ = self.engine.analyze_batch(inp_recovered)
+        self.assertTrue(res_rec[0].is_thermal_quarantined)
+        self.assertFalse(res_rec[1].is_thermal_quarantined)
+        self.assertEqual(res_rec[1].hot_spot_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertFalse(res_rec[1].is_integration_complete)
+        self.assertIsNone(res_rec[1].cumulative_aging_hours)
+
+    def test_n01_engine_handles_large_oil_exponent_overflow_without_arbitrary_bound(self):
+        # Founder Option A: oil_exponent_x=5000.0 passes parameter validation, safely quarantines on solver overflow
+        params_big_x = ThermalModelParameters(
+            rated_top_oil_rise_k=make_provenanced_param("rated_top_oil_rise_k", 55.0, "K", asset_id="TX-01"),
+            rated_hot_spot_rise_k=make_provenanced_param("rated_hot_spot_rise_k", 25.0, "K", asset_id="TX-01"),
+            loss_ratio_r=make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+            oil_exponent_x=make_provenanced_param("oil_exponent_x", 5000.0, "", asset_id="TX-01"),
+            winding_exponent_y=make_provenanced_param("winding_exponent_y", 0.8, "", asset_id="TX-01"),
+            time_constant_oil_hours=make_provenanced_param("time_constant_oil_hours", 3.0, "h", asset_id="TX-01"),
+            time_constant_winding_hours=make_provenanced_param("time_constant_winding_hours", 0.1, "h", asset_id="TX-01"),
+        )
+        res, issues = self.engine.analyze_batch(
+            ThermalAnalysisInput(
+                asset_id="TX-01",
+                loading_results=[make_loading_record(2.0, self.t0), make_loading_record(1.0, self.t1)],
+                thermal_parameters=params_big_x,
+                insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEEE,
+                aging_standard=AgingStandardPreference.IEEE,
+                ambient_temperature_series=[30.0, 30.0],
+                measured_top_oil_series=[85.0, None],
+                measured_hot_spot_series=[110.0, None],
+                continuity_tolerance_seconds=7200.0,
+            )
+        )
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertTrue(res[1].is_thermal_quarantined)
+        self.assertIsNone(res[0].cumulative_aging_hours)
+        self.assertTrue(any(i.code == ERR_THERMAL_NUMERICAL_OVERFLOW for i in issues))
+
+    def test_n01_engine_handles_iec_h_times_g_overflow(self):
+        params_iec_hg = ThermalModelParameters(
+            rated_top_oil_rise_k=make_provenanced_param("rated_top_oil_rise_k", 55.0, "K", asset_id="TX-01"),
+            hot_spot_factor_h=make_provenanced_param("hot_spot_factor_h", 1e200, "", asset_id="TX-01"),
+            winding_to_oil_gradient_g=make_provenanced_param("winding_to_oil_gradient_g", 1e200, "K", asset_id="TX-01"),
+            loss_ratio_r=make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+            oil_exponent_x=make_provenanced_param("oil_exponent_x", 0.8, "", asset_id="TX-01"),
+            winding_exponent_y=make_provenanced_param("winding_exponent_y", 1.3, "", asset_id="TX-01"),
+            time_constant_oil_hours=make_provenanced_param("time_constant_oil_hours", 3.0, "h", asset_id="TX-01"),
+            time_constant_winding_hours=make_provenanced_param("time_constant_winding_hours", 0.1, "h", asset_id="TX-01"),
+        )
+        res, issues = self.engine.analyze_batch(
+            ThermalAnalysisInput(
+                asset_id="TX-01",
+                loading_results=[make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)],
+                thermal_parameters=params_iec_hg,
+                insulation_system=InsulationSystemType.NON_THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEC,
+                aging_standard=AgingStandardPreference.IEC,
+                ambient_temperature_series=[30.0, 30.0],
+                measured_top_oil_series=[85.0, None],
+                measured_hot_spot_series=[104.0, None],
+                continuity_tolerance_seconds=7200.0,
+            )
+        )
+        self.assertTrue(res[0].is_thermal_quarantined)
+        self.assertTrue(res[1].is_thermal_quarantined)
+        self.assertIsNone(res[0].cumulative_aging_hours)
+        self.assertTrue(any(i.code == ERR_THERMAL_NUMERICAL_OVERFLOW for i in issues))
+
+    def test_n01_engine_handles_non_finite_sensor_subtraction_and_interval_overflow(self):
+        # raw_oil=1e308, ambient=-1e308 -> rise overflows float
+        res_sub, iss_sub = self.engine.analyze_batch(
+            ThermalAnalysisInput(
+                asset_id="TX-01",
+                loading_results=[make_loading_record(1.0, self.t0)],
+                thermal_parameters=make_valid_ieee_params("TX-01"),
+                insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEEE,
+                aging_standard=AgingStandardPreference.IEEE,
+                ambient_temperature_series=[-1e308],
+                measured_top_oil_series=[1e308],
+                measured_hot_spot_series=[110.0],
+                continuity_tolerance_seconds=7200.0,
+            )
+        )
+        self.assertTrue(res_sub[0].is_thermal_quarantined)
+        self.assertIsNone(res_sub[0].top_oil_rise_k)
+        self.assertFalse(res_sub[0].is_integration_complete)
+        self.assertTrue(any(i.code == ERR_THERMAL_NUMERICAL_OVERFLOW for i in iss_sub))
+
+        # Finite IEC aging rate near 2^1019 * 24000 h overflows lol_increment cleanly
+        t_far = self.t0 + timedelta(days=1000)
+        res_inc, iss_inc = self.engine.analyze_batch(
+            ThermalAnalysisInput(
+                asset_id="TX-01",
+                loading_results=[make_loading_record(1.0, self.t0), make_loading_record(1.0, t_far)],
+                thermal_parameters=make_valid_iec_params("TX-01"),
+                insulation_system=InsulationSystemType.NON_THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEC,
+                aging_standard=AgingStandardPreference.IEC,
+                ambient_temperature_series=[30.0, 30.0],
+                measured_top_oil_series=[85.0, 85.0],
+                measured_hot_spot_series=[6212.0, 104.0],  # (6212 - 98) / 6 = 1019.0
+                continuity_tolerance_seconds=1000.0 * 86400.0,
+            )
+        )
+        self.assertTrue(res_inc[0].is_thermal_quarantined)
+        self.assertIsNone(res_inc[0].forward_interval_result.equivalent_aging_hours)
+        self.assertFalse(res_inc[0].is_integration_complete)
+        self.assertIsNone(res_inc[0].cumulative_aging_hours)
+        self.assertTrue(any(i.code == ERR_THERMAL_NUMERICAL_OVERFLOW for i in iss_inc))
+
+    def test_n01_engine_handles_cumulative_aging_and_percent_overflow(self):
+        # Two consecutive intervals each producing ~1.12e308 h -> sum overflows IEEE 754 float
+        t_mid = self.t0 + timedelta(hours=20)
+        t_end = t_mid + timedelta(hours=20)
+        res_cum, iss_cum = self.engine.analyze_batch(
+            ThermalAnalysisInput(
+                asset_id="TX-01",
+                loading_results=[
+                    make_loading_record(1.0, self.t0),
+                    make_loading_record(1.0, t_mid),
+                    make_loading_record(1.0, t_end),
+                ],
+                thermal_parameters=make_valid_iec_params("TX-01"),
+                insulation_system=InsulationSystemType.NON_THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEC,
+                aging_standard=AgingStandardPreference.IEC,
+                ambient_temperature_series=[30.0, 30.0, 30.0],
+                measured_top_oil_series=[85.0, 85.0, 85.0],
+                measured_hot_spot_series=[6212.0, 6212.0, 104.0],
+                continuity_tolerance_seconds=100000.0,
+            )
+        )
+        self.assertFalse(res_cum[0].is_integration_complete)
+        self.assertIsNone(res_cum[0].cumulative_aging_hours)
+        self.assertTrue(any(i.code == ERR_THERMAL_NUMERICAL_OVERFLOW and i.field_name == "cumulative_aging_hours" for i in iss_cum))
+
+        # Finite cumulative aging / tiny reference_life_hours * 100 overflows percentage
+        params_tiny_ref = ThermalModelParameters(
+            rated_top_oil_rise_k=make_provenanced_param("rated_top_oil_rise_k", 55.0, "K", asset_id="TX-01"),
+            rated_hot_spot_rise_k=make_provenanced_param("rated_hot_spot_rise_k", 25.0, "K", asset_id="TX-01"),
+            loss_ratio_r=make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+            oil_exponent_x=make_provenanced_param("oil_exponent_x", 0.8, "", asset_id="TX-01"),
+            winding_exponent_y=make_provenanced_param("winding_exponent_y", 1.3, "", asset_id="TX-01"),
+            time_constant_oil_hours=make_provenanced_param("time_constant_oil_hours", 3.0, "h", asset_id="TX-01"),
+            time_constant_winding_hours=make_provenanced_param("time_constant_winding_hours", 0.1, "h", asset_id="TX-01"),
+            reference_life_hours=make_provenanced_param("reference_life_hours", 0.1, "h", asset_id="TX-01"),
+        )
+        res_pct, iss_pct = self.engine.analyze_batch(
+            ThermalAnalysisInput(
+                asset_id="TX-01",
+                loading_results=[make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)],
+                thermal_parameters=params_tiny_ref,
+                insulation_system=InsulationSystemType.NON_THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEC,
+                aging_standard=AgingStandardPreference.IEC,
+                ambient_temperature_series=[30.0, 30.0],
+                measured_top_oil_series=[85.0, 85.0],
+                measured_hot_spot_series=[6212.0, 104.0],
+                continuity_tolerance_seconds=7200.0,
+            )
+        )
+        self.assertIsNotNone(res_pct[0].cumulative_aging_hours)
+        self.assertTrue(math.isfinite(res_pct[0].cumulative_aging_hours.value))
+        self.assertIsNone(res_pct[0].loss_of_life_percent)
+        self.assertTrue(any(i.code == ERR_THERMAL_NUMERICAL_OVERFLOW and i.field_name == "loss_of_life_percent" for i in iss_pct))
+
+    # --- D-01 & D-02: Oversized integer safety in engine and thermal parameters ---
+
+    def _bypass_meas_value(self, value, unit="K"):
+        meas = Measurement(1.0, unit, EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0)
+        object.__setattr__(meas, "value", value)
+        return meas
+
+    def test_d01_engine_rejects_oversized_int_and_bool_in_loading_and_prior_state(self):
+        params = make_valid_ieee_params("TX-01")
+        # Oversized loading_ratio_pu.value (bypassed Measurement)
+        for bad_load in (10**400, -(10**400), True):
+            lr_bad = TransformerLoadingResult(is_computed=True, loading_ratio_pu=self._bypass_meas_value(bad_load, "pu"))
+            res, issues = self.engine.analyze_batch(
+                ThermalAnalysisInput(
+                    asset_id="TX-01",
+                    loading_results=[lr_bad, make_loading_record(1.0, self.t1)],
+                    thermal_parameters=params,
+                    insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+                    thermal_model_standard=ThermalModelStandard.IEEE,
+                    aging_standard=AgingStandardPreference.IEEE,
+                    ambient_temperature_series=[30.0, 30.0],
+                    measured_top_oil_series=[85.0, None],
+                    measured_hot_spot_series=[110.0, None],
+                    continuity_tolerance_seconds=7200.0,
+                )
+            )
+            self.assertTrue(res[0].is_continuity_break)
+            self.assertTrue(res[1].is_thermal_quarantined)
+            self.assertIsNone(res[0].cumulative_aging_hours)
+            self.assertTrue(any(i.code == "ERR_INVALID_LOADING_QUALITY" and i.severity == IssueSeverity.CRITICAL for i in issues))
+
+        # Oversized integers in each prior-state temperature and rise field
+        base_ok_oil_t = Measurement(85.0, "°C", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0)
+        base_ok_hs_t = Measurement(110.0, "°C", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0)
+        base_ok_oil_r = Measurement(55.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0)
+        base_ok_hs_r = Measurement(25.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0)
+        prior_cases = [
+            ("top_oil_temp_c", dict(top_oil_temp_c=self._bypass_meas_value(10**400, "°C"), hot_spot_temp_c=base_ok_hs_t, top_oil_rise_k=base_ok_oil_r, hot_spot_rise_k=base_ok_hs_r)),
+            ("hot_spot_temp_c", dict(top_oil_temp_c=base_ok_oil_t, hot_spot_temp_c=self._bypass_meas_value(10**400, "°C"), top_oil_rise_k=base_ok_oil_r, hot_spot_rise_k=base_ok_hs_r)),
+            ("top_oil_rise_k", dict(top_oil_temp_c=base_ok_oil_t, hot_spot_temp_c=base_ok_hs_t, top_oil_rise_k=self._bypass_meas_value(10**400, "K"), hot_spot_rise_k=base_ok_hs_r)),
+            ("hot_spot_rise_k", dict(top_oil_temp_c=base_ok_oil_t, hot_spot_temp_c=base_ok_hs_t, top_oil_rise_k=base_ok_oil_r, hot_spot_rise_k=self._bypass_meas_value(-(10**400), "K"))),
+        ]
+        for label, prior_kw in prior_cases:
+            prior = ThermalStateResult(is_computed=True, timestamp=self.t0, asset_id="TX-01", **prior_kw)
+            res, issues = self.engine.analyze_batch(
+                ThermalAnalysisInput(
+                    asset_id="TX-01",
+                    loading_results=[make_loading_record(1.0, self.t0)],
+                    thermal_parameters=params,
+                    insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+                    thermal_model_standard=ThermalModelStandard.IEEE,
+                    aging_standard=AgingStandardPreference.IEEE,
+                    ambient_temperature_series=[30.0],
+                    initial_prior_thermal_state=prior,
+                    continuity_tolerance_seconds=7200.0,
+                )
+            )
+            self.assertTrue(res[0].is_thermal_quarantined, msg=f"prior {label} must quarantine")
+            self.assertIsNone(res[0].hot_spot_temp_c, msg=f"prior {label} must not contaminate")
+            self.assertTrue(
+                any(i.code == ERR_UNESTABLISHED_INITIAL_THERMAL_STATE and i.severity == IssueSeverity.CRITICAL for i in issues),
+                msg=f"prior {label} expected critical rejection issue",
+            )
+
+    def test_d02_thermal_parameters_reject_oversized_ints_and_booleans_without_overflow_error(self):
+        field_cases = [
+            "rated_top_oil_rise_k",
+            "rated_hot_spot_rise_k",
+            "loss_ratio_r",
+            "oil_exponent_x",
+            "winding_exponent_y",
+            "time_constant_oil_hours",
+            "time_constant_winding_hours",
+            "reference_life_hours",
+        ]
+        for fname in field_cases:
+            for bad_val in (10**400, -(10**400), True):
+                kw = {
+                    "rated_top_oil_rise_k": make_provenanced_param("rated_top_oil_rise_k", 55.0, "K", asset_id="TX-01"),
+                    "rated_hot_spot_rise_k": make_provenanced_param("rated_hot_spot_rise_k", 25.0, "K", asset_id="TX-01"),
+                    "loss_ratio_r": make_provenanced_param("loss_ratio_r", 5.0, "", asset_id="TX-01"),
+                    "oil_exponent_x": make_provenanced_param("oil_exponent_x", 0.8, "", asset_id="TX-01"),
+                    "winding_exponent_y": make_provenanced_param("winding_exponent_y", 0.8, "", asset_id="TX-01"),
+                    "time_constant_oil_hours": make_provenanced_param("time_constant_oil_hours", 3.0, "h", asset_id="TX-01"),
+                    "time_constant_winding_hours": make_provenanced_param("time_constant_winding_hours", 0.1, "h", asset_id="TX-01"),
+                    "reference_life_hours": make_provenanced_param("reference_life_hours", 180000.0, "h", asset_id="TX-01"),
+                }
+                kw[fname] = make_provenanced_param(fname, bad_val, "", asset_id="TX-01")
+                params = ThermalModelParameters(**kw)
+                res, issues = self.engine.analyze_batch(
+                    ThermalAnalysisInput(
+                        asset_id="TX-01",
+                        loading_results=[make_loading_record(1.0, self.t0)],
+                        thermal_parameters=params,
+                        insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+                        thermal_model_standard=ThermalModelStandard.IEEE,
+                        aging_standard=AgingStandardPreference.IEEE,
+                        ambient_temperature_series=[30.0],
+                        measured_top_oil_series=[85.0],
+                        measured_hot_spot_series=[110.0],
+                        continuity_tolerance_seconds=7200.0,
+                    )
+                )
+                self.assertEqual(len(res), 1)
+                self.assertTrue(
+                    any(
+                        i.code == ERR_INVALID_PARAMETER_VALUE
+                        and i.severity == IssueSeverity.CRITICAL
+                        and i.field_name == fname
+                        for i in issues
+                    ),
+                    msg=f"Expected ERR_INVALID_PARAMETER_VALUE for {fname}={type(bad_val).__name__}",
+                )
+                if fname == "reference_life_hours":
+                    self.assertIsNone(res[0].loss_of_life_percent)
 
 
 if __name__ == "__main__":
