@@ -8,11 +8,15 @@ from scientific.ingestion.contracts import (
     RawTelemetryReading,
     RawTelemetryRecord,
 )
-from scientific.ingestion.parser import parse_raw_telemetry_batch
+from scientific.ingestion.parser import (
+    parse_raw_telemetry_batch,
+    parse_raw_telemetry_batch_with_issues,
+)
 
 __all__ = [
     "RawTelemetryReading",
     "RawTelemetryRecord",
     "RawTelemetryBatch",
     "parse_raw_telemetry_batch",
+    "parse_raw_telemetry_batch_with_issues",
 ]

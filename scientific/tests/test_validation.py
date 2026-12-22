@@ -3,7 +3,7 @@ GridPulse — Phase 2 Step 2 Data Validation & Ingestion Unit Tests
 Tests all 20 required behaviors and the five approved corrections.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 import unittest
 
@@ -29,7 +29,10 @@ from scientific.ingestion.contracts import (
     RawTelemetryReading,
     RawTelemetryRecord,
 )
-from scientific.ingestion.parser import parse_raw_telemetry_batch
+from scientific.ingestion.parser import (
+    parse_raw_telemetry_batch,
+    parse_raw_telemetry_batch_with_issues,
+)
 from scientific.validation.engine import TelemetryValidator
 from scientific.validation.rules import (
     FlatlineThreshold,
@@ -855,6 +858,285 @@ class TestStage2ValidationHardening(unittest.TestCase):
         vb_after, issues_after = self.validator.validate_batch(RawTelemetryBatch(self.asset_id, 60, recs_after))
         self.assertTrue(any(i.code == "WARN_FLATLINE_DETECTED" for i in issues_after))
         self.assertEqual(vb_after.records[6].voltage_a.quality, MeasurementQuality.SUSPECT)
+
+
+class TestStage32IngestionParserHardening(unittest.TestCase):
+    """Comprehensive regression tests for Stage 3.2 (S-10 ingestion parser hardening)."""
+
+    def setUp(self):
+        self.asset_id = "TX-S32-01"
+        self.utc = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.ist = datetime(2026, 12, 22, 11, 30, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        self.naive = datetime(2026, 12, 22, 6, 0, 0)
+
+    def _payload(self, records, nominal_interval_seconds=60):
+        return {
+            "asset_id": self.asset_id,
+            "nominal_interval_seconds": nominal_interval_seconds,
+            "source_format": "JSON",
+            "records": records,
+        }
+
+    # --- Timestamp tests (1-9) ---
+    def test_valid_utc_timestamp_representations(self):
+        payload = self._payload([
+            {
+                "timestamp": self.utc,
+                "readings": [{"channel_tag": "v_a", "raw_value": 230.0, "source_unit": "V"}],
+            },
+            {
+                "timestamp": "2026-12-22T06:01:00Z",
+                "readings": [{"channel_tag": "v_a", "raw_value": 231.0, "source_unit": "V", "timestamp": "2026-12-22T06:01:00z"}],
+            },
+            {
+                "timestamp": "2026-12-22T06:02:00+00:00",
+                "readings": [{"channel_tag": "v_a", "raw_value": 232.0, "source_unit": "V", "timestamp": "2026-12-22T06:02:00+00:00"}],
+            },
+        ])
+        batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=True)
+        self.assertIsNotNone(batch)
+        self.assertEqual(len(issues), 0)
+        self.assertEqual(len(batch.records), 3)
+        self.assertIsNone(batch.ingestion_timestamp)
+        for rec in batch.records:
+            self.assertEqual(rec.timestamp.tzinfo, timezone.utc)
+            self.assertEqual(rec.readings[0].timestamp.tzinfo, timezone.utc)
+
+    def test_record_timestamp_rejections_strict(self):
+        bad_ts_cases = [
+            self.naive,
+            "2026-12-22T06:00:00",
+            self.ist,
+            "2026-12-22T11:30:00+05:30",
+            "NOT_A_TIMESTAMP",
+            "",
+            12345,
+            True,
+        ]
+        for bad_ts in bad_ts_cases:
+            payload = self._payload([{"timestamp": bad_ts, "readings": []}])
+            with self.assertRaises(TelemetryValidationError, msg=f"record ts={bad_ts!r}"):
+                parse_raw_telemetry_batch(payload, strict=True)
+
+    def test_missing_vs_malformed_record_timestamp(self):
+        payload = self._payload([
+            {"readings": []},
+            {"timestamp": None, "readings": []},
+            {"timestamp": "NOT_A_TIMESTAMP", "readings": []},
+        ])
+        batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=False)
+        self.assertIsNotNone(batch)
+        self.assertEqual(len(batch.records), 0)
+        self.assertEqual(len(issues), 3)
+        self.assertEqual(issues[0].code, "ERR_MISSING_TIMESTAMP")
+        self.assertEqual(issues[1].code, "ERR_MISSING_TIMESTAMP")
+        self.assertEqual(issues[2].code, "ERR_MALFORMED_TIMESTAMP")
+        for iss in issues:
+            self.assertIsNone(iss.timestamp)
+
+    def test_malformed_reading_timestamp_strict_no_fallback_to_record_ts(self):
+        for bad_r_ts in ("NOT_A_TIMESTAMP", "2026-12-22T06:00:00", "2026-12-22T11:30:00+05:30", self.naive, self.ist, 999):
+            payload = self._payload([
+                {
+                    "timestamp": "2026-12-22T06:00:00Z",
+                    "readings": [
+                        {"channel_tag": "v_a", "raw_value": 230.0, "source_unit": "V", "timestamp": bad_r_ts},
+                    ],
+                }
+            ])
+            with self.assertRaises(TelemetryValidationError, msg=f"reading ts={bad_r_ts!r}"):
+                parse_raw_telemetry_batch(payload, strict=True)
+
+    def test_malformed_reading_timestamp_non_strict_issues_and_preserves_siblings(self):
+        payload = self._payload([
+            {
+                "timestamp": "2026-12-22T06:00:00Z",
+                "readings": [
+                    {"channel_tag": "v_a", "raw_value": 230.0, "source_unit": "V"},
+                    {"channel_tag": "v_b", "raw_value": 231.0, "source_unit": "V", "timestamp": "BAD_TS"},
+                    {"channel_tag": "v_c", "raw_value": 232.0, "source_unit": "V", "timestamp": "2026-12-22T11:30:00+05:30"},
+                ],
+            }
+        ])
+        batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=False)
+        self.assertIsNotNone(batch)
+        self.assertEqual(len(batch.records), 1)
+        self.assertEqual([r.channel_tag for r in batch.records[0].readings], ["v_a"])
+        self.assertEqual(len(issues), 2)
+        self.assertEqual(issues[0].code, "ERR_MALFORMED_TIMESTAMP")
+        self.assertEqual(issues[0].field_name, "records[0].readings[1].timestamp")
+        self.assertIn("v_b", issues[0].message)
+        self.assertIsNone(issues[0].timestamp)
+        self.assertEqual(issues[1].code, "ERR_NON_UTC_TIMESTAMP")
+        self.assertEqual(issues[1].field_name, "records[0].readings[2].timestamp")
+        self.assertIn("v_c", issues[1].message)
+        self.assertIsNone(issues[1].timestamp)
+
+    # --- Numeric tests (10-18) ---
+    def test_valid_numeric_values_including_zero_negative_and_missing(self):
+        payload = self._payload([
+            {
+                "timestamp": self.utc,
+                "readings": [
+                    {"channel_tag": "p", "raw_value": 100, "source_unit": "kW"},
+                    {"channel_tag": "q", "raw_value": 12.5, "source_unit": "kVAR"},
+                    {"channel_tag": "i_a", "raw_value": 0, "source_unit": "A"},
+                    {"channel_tag": "pf", "raw_value": -0.95, "source_unit": "ratio"},
+                    {"channel_tag": "v_a", "raw_value": None, "source_unit": "V"},
+                    {"channel_tag": "v_b", "raw_value": "230.25", "source_unit": "V"},
+                ],
+            }
+        ])
+        batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=True)
+        self.assertEqual(len(issues), 0)
+        vals = {r.channel_tag: r.raw_value for r in batch.records[0].readings}
+        self.assertEqual(vals["p"], 100.0)
+        self.assertEqual(vals["q"], 12.5)
+        self.assertEqual(vals["i_a"], 0.0)
+        self.assertEqual(vals["pf"], -0.95)
+        self.assertIsNone(vals["v_a"])
+        self.assertEqual(vals["v_b"], 230.25)
+
+    def test_invalid_numeric_values_rejected_strict_and_non_strict(self):
+        bad_values = [
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "nan",
+            "inf",
+            "-inf",
+            "abc",
+            "",
+            object(),
+            {"x": 1},
+            [1.0],
+        ]
+        for bad_val in bad_values:
+            payload = self._payload([
+                {
+                    "timestamp": self.utc,
+                    "readings": [{"channel_tag": "v_a", "raw_value": bad_val, "source_unit": "V"}],
+                }
+            ])
+            with self.assertRaises(TelemetryValidationError, msg=f"strict raw_value={bad_val!r}"):
+                parse_raw_telemetry_batch(payload, strict=True)
+
+            batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=False)
+            self.assertIsNotNone(batch)
+            self.assertEqual(len(batch.records[0].readings), 0)
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0].code, "ERR_INVALID_NUMERIC")
+            self.assertEqual(issues[0].field_name, "records[0].readings[0].raw_value")
+            self.assertEqual(issues[0].timestamp, self.utc)
+
+    # --- Sampling interval tests (19-26) ---
+    def test_nominal_interval_valid_int_and_float(self):
+        for good_interval in (60, 1, 0.5, 300.25, 86400.0):
+            payload = self._payload([], nominal_interval_seconds=good_interval)
+            batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=True)
+            self.assertEqual(len(issues), 0)
+            self.assertEqual(batch.nominal_interval_seconds, good_interval)
+
+    def test_nominal_interval_invalid_rejected(self):
+        bad_intervals = (0, 0.0, -60, -0.5, True, False, float("nan"), float("inf"), float("-inf"), "60", None)
+        for bad_interval in bad_intervals:
+            payload = self._payload([], nominal_interval_seconds=bad_interval)
+            with self.assertRaises(TelemetryValidationError, msg=f"interval={bad_interval!r}"):
+                parse_raw_telemetry_batch(payload, strict=True)
+
+            batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=False)
+            self.assertIsNone(batch)
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0].code, "ERR_INVALID_NOMINAL_INTERVAL")
+            self.assertEqual(issues[0].field_name, "nominal_interval_seconds")
+            self.assertIsNone(issues[0].timestamp)
+
+    # --- Structured API / compatibility / contract tests (27-33) ---
+    def test_legacy_api_retains_contract_and_raises_on_batch_errors(self):
+        payload = self._payload([
+            {
+                "timestamp": "2026-12-22T06:00:00Z",
+                "readings": [
+                    {"channel_tag": "v_a", "raw_value": 230.0, "source_unit": "V"},
+                    {"channel_tag": "v_b", "raw_value": True, "source_unit": "V"},
+                ],
+            }
+        ])
+        res = parse_raw_telemetry_batch(payload, strict=False)
+        self.assertIsInstance(res, RawTelemetryBatch)
+        self.assertEqual([r.channel_tag for r in res.records[0].readings], ["v_a"])
+        self.assertIsNone(res.ingestion_timestamp)
+
+        with self.assertRaises(TelemetryValidationError):
+            parse_raw_telemetry_batch("not-a-dict", strict=False)
+
+    def test_completely_invalid_batch_returns_none_with_issue(self):
+        for bad_payload, expected_code in (
+            ("not-a-dict", "ERR_INVALID_PAYLOAD"),
+            ({"records": []}, "ERR_INVALID_ASSET_ID"),
+            ({"asset_id": self.asset_id, "records": "bad"}, "ERR_INVALID_RECORDS"),
+        ):
+            batch, issues = parse_raw_telemetry_batch_with_issues(bad_payload, strict=False)
+            self.assertIsNone(batch)
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0].code, expected_code)
+            self.assertIsNone(issues[0].timestamp)
+
+    def test_partially_valid_batch_and_no_duplicate_issues(self):
+        payload = self._payload([
+            "not-a-record-dict",
+            {
+                "timestamp": "2026-12-22T06:00:00Z",
+                "readings": [
+                    "not-a-reading-dict",
+                    {"raw_value": 230.0, "source_unit": "V"},
+                    {"channel_tag": "v_a", "raw_value": 230.0, "source_unit": "V"},
+                    {"channel_tag": "v_b", "raw_value": "bad", "source_unit": "V"},
+                ],
+            },
+            {"timestamp": "2026-12-22T06:01:00Z", "readings": "not-a-list"},
+        ])
+        batch, issues = parse_raw_telemetry_batch_with_issues(payload, strict=False)
+        self.assertIsNotNone(batch)
+        self.assertEqual(len(batch.records), 1)
+        self.assertEqual([r.channel_tag for r in batch.records[0].readings], ["v_a"])
+        # Exactly 1 issue per rejected item (5 total)
+        self.assertEqual(
+            [i.code for i in issues],
+            [
+                "ERR_INVALID_RECORD",
+                "ERR_INVALID_READING",
+                "ERR_MISSING_CHANNEL_TAG",
+                "ERR_INVALID_NUMERIC",
+                "ERR_INVALID_READINGS",
+            ],
+        )
+        self.assertEqual(
+            [i.field_name for i in issues],
+            [
+                "records[0]",
+                "records[1].readings[0]",
+                "records[1].readings[1].channel_tag",
+                "records[1].readings[3].raw_value",
+                "records[2].readings",
+            ],
+        )
+
+    def test_ingestion_contracts_enforce_strict_utc_and_interval(self):
+        with self.assertRaises(ValueError):
+            RawTelemetryReading("v_a", 230.0, "V", self.ist)
+        with self.assertRaises(ValueError):
+            RawTelemetryRecord(self.asset_id, self.ist)
+        for bad_interval in (True, False, float("nan"), float("inf"), float("-inf"), 0, -1, 10**400, -(10**400)):
+            with self.assertRaises(ValueError, msg=f"interval={bad_interval!r}"):
+                RawTelemetryBatch(self.asset_id, bad_interval)
+        for good_interval in (5e-324, 1e308):
+            b_ok = RawTelemetryBatch(self.asset_id, good_interval)
+            self.assertEqual(b_ok.nominal_interval_seconds, good_interval)
+        with self.assertRaises(ValueError):
+            RawTelemetryBatch(self.asset_id, 60, ingestion_timestamp=self.ist)
 
 
 if __name__ == "__main__":
