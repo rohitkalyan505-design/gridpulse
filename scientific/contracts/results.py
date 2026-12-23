@@ -20,9 +20,11 @@ loss of life calculations, unbalance factors, anomaly algorithms, ML models,
 or decision heuristics.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union
+from enum import Enum
+import math
+from typing import Any, Dict, List, Optional, Set, Union
 import uuid
 
 from scientific.contracts.enums import (
@@ -35,6 +37,142 @@ from scientific.contracts.enums import (
 from scientific.contracts.issues import ProcessingIssue
 from scientific.contracts.measurement import Measurement
 from scientific.contracts.provenance import ProvenanceMetadata
+
+
+def _serialize_float(value: float) -> Union[float, Dict[str, str]]:
+    """Preserves finite floats and tags non-finite values for strict RFC 8259 JSON."""
+    if math.isnan(value):
+        return {"$number": "NaN"}
+    if math.isinf(value):
+        return {"$number": "Infinity" if value > 0 else "-Infinity"}
+    return value
+
+
+def _serialize_issue(issue: ProcessingIssue) -> Dict[str, Any]:
+    """Serializes a ProcessingIssue preserving all six fields with nullable timestamp."""
+    return {
+        "stage": issue.stage,
+        "severity": issue.severity.value if isinstance(issue.severity, Enum) else issue.severity,
+        "code": issue.code,
+        "message": issue.message,
+        "field_name": issue.field_name,
+        "timestamp": issue.timestamp.isoformat() if issue.timestamp is not None else None,
+    }
+
+
+def _to_json_compatible(value: Any, _active_ids: Optional[Set[int]] = None) -> Any:
+    """
+    Deterministically serializes scientific values into strictly JSON-compatible
+    primitives without mutating inputs, sharing mutable containers, coercing
+    arbitrary objects to strings, or introducing circular imports.
+    """
+    if value is None:
+        return None
+    if isinstance(value, Enum):
+        return _to_json_compatible(value.value, _active_ids)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return _serialize_float(value)
+    if isinstance(value, complex):
+        return {
+            "real": _serialize_float(value.real),
+            "imag": _serialize_float(value.imag),
+        }
+    if isinstance(value, datetime):
+        return value.isoformat()
+
+    active = _active_ids if _active_ids is not None else set()
+    obj_id = id(value)
+
+    if isinstance(value, Measurement):
+        if obj_id in active:
+            raise ValueError("Circular reference detected while serializing Measurement.")
+        active.add(obj_id)
+        try:
+            return {
+                "value": _to_json_compatible(value.value, active),
+                "unit": value.unit,
+                "evidence": _to_json_compatible(value.evidence, active),
+                "quality": _to_json_compatible(value.quality, active),
+                "timestamp": value.timestamp.isoformat(),
+                "sensor_id": value.sensor_id,
+                "metadata": _to_json_compatible(value.metadata, active),
+            }
+        finally:
+            active.discard(obj_id)
+
+    if isinstance(value, ProcessingIssue):
+        if obj_id in active:
+            raise ValueError("Circular reference detected while serializing ProcessingIssue.")
+        active.add(obj_id)
+        try:
+            return _serialize_issue(value)
+        finally:
+            active.discard(obj_id)
+
+    if isinstance(value, dict):
+        if obj_id in active:
+            raise ValueError("Circular reference detected while serializing dict.")
+        active.add(obj_id)
+        try:
+            out: Dict[str, Any] = {}
+            for k, v in value.items():
+                if type(k) is not str:
+                    raise TypeError(
+                        f"Dictionary keys must be exact built-in strings for JSON serialization, "
+                        f"got {type(k).__name__} ({k!r})."
+                    )
+                out[k] = _to_json_compatible(v, active)
+            return out
+        finally:
+            active.discard(obj_id)
+
+    if isinstance(value, (list, tuple)):
+        if obj_id in active:
+            raise ValueError(
+                f"Circular reference detected while serializing {type(value).__name__}."
+            )
+        active.add(obj_id)
+        try:
+            return [_to_json_compatible(item, active) for item in value]
+        finally:
+            active.discard(obj_id)
+
+    if not isinstance(value, type):
+        to_dict_fn = getattr(value, "to_dict", None)
+        if callable(to_dict_fn):
+            if obj_id in active:
+                raise ValueError(
+                    f"Circular reference detected while serializing {type(value).__name__}."
+                )
+            active.add(obj_id)
+            try:
+                return _to_json_compatible(to_dict_fn(), active)
+            finally:
+                active.discard(obj_id)
+
+    if is_dataclass(value) and not isinstance(value, type):
+        if obj_id in active:
+            raise ValueError(
+                f"Circular reference detected while serializing {type(value).__name__}."
+            )
+        active.add(obj_id)
+        try:
+            return {
+                f.name: _to_json_compatible(getattr(value, f.name), active)
+                for f in fields(value)
+            }
+        finally:
+            active.discard(obj_id)
+
+    raise TypeError(
+        f"Unsupported object type for JSON serialization: {type(value).__name__}."
+    )
 
 
 @dataclass(frozen=True)
@@ -294,19 +432,11 @@ class ScientificRunResult:
             raise ValueError("time_window_end cannot precede time_window_start.")
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serializes the result to a clean dictionary representation for export and caching."""
+        """Serializes the result to a lossless, strictly JSON-compatible dictionary."""
         def serialize_measurement(m: Optional[Measurement[Any]]) -> Optional[Dict[str, Any]]:
             if m is None:
                 return None
-            return {
-                "value": m.value,
-                "unit": m.unit,
-                "evidence": m.evidence.value,
-                "quality": m.quality.value,
-                "timestamp": m.timestamp.isoformat(),
-                "sensor_id": m.sensor_id,
-                "metadata": m.metadata,
-            }
+            return _to_json_compatible(m)
 
         return {
             "run_id": self.run_id,
@@ -331,7 +461,7 @@ class ScientificRunResult:
                 "assumptions_applied": [
                     {
                         "parameter_name": a.parameter_name,
-                        "assumed_value": a.assumed_value,
+                        "assumed_value": _to_json_compatible(a.assumed_value),
                         "unit": a.unit,
                         "rationale": a.rationale,
                         "standard_reference": (
@@ -339,6 +469,7 @@ class ScientificRunResult:
                                 "standard_id": a.standard_reference.standard_id,
                                 "edition_year": a.standard_reference.edition_year,
                                 "purpose_context": a.standard_reference.purpose_context,
+                                "associated_target": a.standard_reference.associated_target,
                             }
                             if a.standard_reference
                             else None
@@ -347,7 +478,7 @@ class ScientificRunResult:
                     }
                     for a in self.provenance.assumptions_applied
                 ],
-                "evidence_tally": self.provenance.evidence_tally,
+                "evidence_tally": _to_json_compatible(self.provenance.evidence_tally),
             },
             "validation_summary": {
                 "total_records": self.validation_summary.total_records,
@@ -379,7 +510,7 @@ class ScientificRunResult:
                     "apparent_power_calculated_kva": serialize_measurement(self.electrical_features.apparent_power_calculated_kva),
                     "power_factor_measured": serialize_measurement(self.electrical_features.power_factor_measured),
                     "power_factor_calculated": serialize_measurement(self.electrical_features.power_factor_calculated),
-                    "calculation_provenance": self.electrical_features.calculation_provenance,
+                    "calculation_provenance": _to_json_compatible(self.electrical_features.calculation_provenance),
                 }
                 if self.electrical_features
                 else None
@@ -389,16 +520,16 @@ class ScientificRunResult:
                     "is_computed": self.transformer_loading.is_computed,
                     "loading_ratio_pu": serialize_measurement(self.transformer_loading.loading_ratio_pu),
                     "loading_percent": serialize_measurement(self.transformer_loading.loading_percent),
-                    "loading_state": self.transformer_loading.loading_state.value if self.transformer_loading.loading_state else None,
+                    "loading_state": _to_json_compatible(self.transformer_loading.loading_state),
                     "total_apparent_power_kva": serialize_measurement(self.transformer_loading.total_apparent_power_kva),
                     "time_weighted_average_loading_pu": serialize_measurement(self.transformer_loading.time_weighted_average_loading_pu),
                     "peak_loading_ratio_pu": serialize_measurement(self.transformer_loading.peak_loading_ratio_pu),
                     "peak_loading_timestamp": self.transformer_loading.peak_loading_timestamp.isoformat() if self.transformer_loading.peak_loading_timestamp else None,
                     "is_overloaded": self.transformer_loading.is_overloaded,
                     "is_emergency": self.transformer_loading.is_emergency,
-                    "total_overload_duration_seconds": self.transformer_loading.total_overload_duration_seconds,
-                    "overload_cycles": [c.to_dict() for c in self.transformer_loading.overload_cycles],
-                    "calculation_provenance": self.transformer_loading.calculation_provenance,
+                    "total_overload_duration_seconds": _to_json_compatible(self.transformer_loading.total_overload_duration_seconds),
+                    "overload_cycles": [_to_json_compatible(c.to_dict()) for c in self.transformer_loading.overload_cycles],
+                    "calculation_provenance": _to_json_compatible(self.transformer_loading.calculation_provenance),
                 }
                 if self.transformer_loading
                 else None
@@ -414,19 +545,23 @@ class ScientificRunResult:
                     "aging_acceleration_factor_faa": serialize_measurement(self.thermal_state.aging_acceleration_factor_faa),
                     "relative_ageing_rate_v": serialize_measurement(self.thermal_state.relative_ageing_rate_v),
                     "aging_acceleration_factor": serialize_measurement(self.thermal_state.aging_acceleration_factor),
+                    "forward_interval_result": _to_json_compatible(self.thermal_state.forward_interval_result),
                     "equivalent_loss_of_life_hours": serialize_measurement(self.thermal_state.equivalent_loss_of_life_hours),
+                    "cumulative_aging_hours": serialize_measurement(self.thermal_state.cumulative_aging_hours),
                     "loss_of_life_percent": serialize_measurement(self.thermal_state.loss_of_life_percent),
-                    "reference_life_hours": self.thermal_state.reference_life_hours,
+                    "reference_life_hours": _to_json_compatible(self.thermal_state.reference_life_hours),
                     "is_continuity_break": self.thermal_state.is_continuity_break,
                     "is_thermal_quarantined": self.thermal_state.is_thermal_quarantined,
                     "is_integration_complete": self.thermal_state.is_integration_complete,
-                    "thermal_model_standard": (
-                        self.thermal_state.thermal_model_standard.value
-                        if hasattr(self.thermal_state.thermal_model_standard, "value")
-                        else self.thermal_state.thermal_model_standard
-                    ),
-                    "aging_standard": self.thermal_state.aging_standard.value if self.thermal_state.aging_standard else None,
-                    "calculation_provenance": self.thermal_state.calculation_provenance,
+                    "timestamp": self.thermal_state.timestamp.isoformat() if self.thermal_state.timestamp is not None else None,
+                    "asset_id": self.thermal_state.asset_id,
+                    "thermal_model_standard": _to_json_compatible(self.thermal_state.thermal_model_standard),
+                    "aging_standard": _to_json_compatible(self.thermal_state.aging_standard),
+                    "insulation_system": _to_json_compatible(self.thermal_state.insulation_system),
+                    "faa_reference_temperature_c": _to_json_compatible(self.thermal_state.faa_reference_temperature_c),
+                    "v_reference_temperature_c": _to_json_compatible(self.thermal_state.v_reference_temperature_c),
+                    "issues": [_serialize_issue(issue) for issue in self.thermal_state.issues],
+                    "calculation_provenance": _to_json_compatible(self.thermal_state.calculation_provenance),
                 }
                 if self.thermal_state
                 else None
@@ -439,6 +574,15 @@ class ScientificRunResult:
                     "current_unbalance_factor_cuf": serialize_measurement(self.phase_imbalance.current_unbalance_factor_cuf),
                     "neutral_current_a": serialize_measurement(self.phase_imbalance.neutral_current_a),
                     "derating_factor_pu": serialize_measurement(self.phase_imbalance.derating_factor_pu),
+                    "timestamp": self.phase_imbalance.timestamp.isoformat() if self.phase_imbalance.timestamp is not None else None,
+                    "asset_id": self.phase_imbalance.asset_id,
+                    "voltage_magnitude_imbalance": _to_json_compatible(self.phase_imbalance.voltage_magnitude_imbalance),
+                    "current_magnitude_imbalance": _to_json_compatible(self.phase_imbalance.current_magnitude_imbalance),
+                    "voltage_symmetrical_components": _to_json_compatible(self.phase_imbalance.voltage_symmetrical_components),
+                    "current_symmetrical_components": _to_json_compatible(self.phase_imbalance.current_symmetrical_components),
+                    "derating_assessment": _to_json_compatible(self.phase_imbalance.derating_assessment),
+                    "issues": [_serialize_issue(issue) for issue in self.phase_imbalance.issues],
+                    "calculation_provenance": _to_json_compatible(self.phase_imbalance.calculation_provenance),
                 }
                 if self.phase_imbalance
                 else None
@@ -450,8 +594,8 @@ class ScientificRunResult:
                     "anomaly_score": serialize_measurement(self.anomaly_assessment.anomaly_score),
                     "drift_detected": self.anomaly_assessment.drift_detected,
                     "drift_score": serialize_measurement(self.anomaly_assessment.drift_score),
-                    "flagged_dimensions": self.anomaly_assessment.flagged_dimensions,
-                    "confidence": self.anomaly_assessment.confidence,
+                    "flagged_dimensions": _to_json_compatible(self.anomaly_assessment.flagged_dimensions),
+                    "confidence": _to_json_compatible(self.anomaly_assessment.confidence),
                 }
                 if self.anomaly_assessment
                 else None
@@ -462,21 +606,11 @@ class ScientificRunResult:
                     "health_index": serialize_measurement(self.decision_intelligence.health_index),
                     "risk_category": self.decision_intelligence.risk_category,
                     "action_urgency": self.decision_intelligence.action_urgency,
-                    "active_limit_violations": self.decision_intelligence.active_limit_violations,
-                    "recommendations": self.decision_intelligence.recommendations,
+                    "active_limit_violations": _to_json_compatible(self.decision_intelligence.active_limit_violations),
+                    "recommendations": _to_json_compatible(self.decision_intelligence.recommendations),
                 }
                 if self.decision_intelligence
                 else None
             ),
-            "issues": [
-                {
-                    "stage": issue.stage,
-                    "severity": issue.severity.value,
-                    "code": issue.code,
-                    "message": issue.message,
-                    "field_name": issue.field_name,
-                    "timestamp": issue.timestamp.isoformat() if issue.timestamp is not None else None,
-                }
-                for issue in self.issues
-            ],
+            "issues": [_serialize_issue(issue) for issue in self.issues],
         }

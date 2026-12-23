@@ -4,16 +4,24 @@ Validates the structural integrity, invariants, and boundary conditions of
 shared scientific contracts.
 """
 
+from dataclasses import fields
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
+import math
 import unittest
 
 from scientific.contracts.enums import (
+    AgingStandardPreference,
     CoolingType,
     EvidenceClassification,
     InsulationClass,
+    InsulationSystemType,
     IssueSeverity,
     MeasurementQuality,
+    ParameterSourceClass,
+    PhaseSequence,
+    ThermalModelStandard,
     WindingMaterial,
 )
 from scientific.contracts.standards import StandardReference
@@ -49,14 +57,17 @@ from scientific.contracts.results import (
     ThermalStateResult,
     TransformerLoadingResult,
     ValidationSummary,
+    _to_json_compatible,
 )
 
 # Test importability of module-specific contracts
 from scientific.ingestion.contracts import RawTelemetryBatch, RawTelemetryReading, RawTelemetryRecord
 from scientific.validation.contracts import PhysicalBoundaryRule, ValidatedTelemetryBatch, ValidatedTelemetryRecord
 from scientific.features.contracts import ElectricalCalculationInput, TransformerLoadingInput
-from scientific.thermal.contracts import ThermalAnalysisInput, ThermalModelParameters
-from scientific.imbalance.contracts import PhaseImbalanceInput
+from scientific.thermal.contracts import ProvenancedParameter, ThermalAnalysisInput, ThermalModelParameters
+from scientific.thermal.engine import ThermalCalculationEngine
+from scientific.imbalance.contracts import PhaseImbalanceInput, ThreePhaseQuantity
+from scientific.imbalance.engine import PhaseImbalanceEngine
 from scientific.anomaly.contracts import AnomalyBaselineSpec, AnomalyDetectionInput
 from scientific.decisions.contracts import DecisionIntelligenceInput, DecisionRuleCriteria
 
@@ -765,6 +776,319 @@ class TestStep31CoreContractHardening(unittest.TestCase):
                 timestamp=self.utc,
             )
             self.assertEqual(m.value, good_val)
+
+
+class TestStage352LosslessSerialization(unittest.TestCase):
+    """Regression tests for Stage 3.5.2 (S-13 lossless, strict JSON-compatible serialization)."""
+
+    def setUp(self):
+        self.t0 = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(hours=1)
+        self.asset_id = "TX-S352-01"
+        self.spec = TransformerAssetSpec(
+            asset_id=self.asset_id,
+            rated_power_kva=500.0,
+            primary_voltage_v=11000.0,
+            secondary_voltage_v=433.0,
+            rated_frequency_hz=50.0,
+            phases=3,
+            cooling_type=CoolingType.ONAN,
+            winding_material=WindingMaterial.COPPER,
+            insulation_class=InsulationClass.CLASS_A_105,
+        )
+
+    def _make_run(self, **overrides):
+        base = dict(
+            run_id="run-s352-001",
+            asset_id=self.asset_id,
+            time_window_start=self.t0,
+            time_window_end=self.t1,
+            pipeline_version="0.2.0-s352",
+            provenance=ProvenanceMetadata(
+                pipeline_version="0.2.0-s352",
+                execution_timestamp=self.t1,
+                telemetry_digest="a" * 64,
+                asset_id=self.asset_id,
+                standards_referenced=[
+                    StandardReference("IEEE C57.91", "2011", "Thermal modeling", associated_target="thermal_state"),
+                ],
+                assumptions_applied=[
+                    EngineeringAssumption(
+                        parameter_name="ambient_proxy",
+                        assumed_value=(30.0, float("nan"), complex(1.0, float("inf"))),
+                        unit="degC",
+                        rationale="Unit test complex/non-finite assumption serialization",
+                        standard_reference=StandardReference(
+                            "IEC 60076-7", "2018", "Ambient reference", associated_target="ambient_temp_c"
+                        ),
+                        sensitivity_impact="LOW",
+                    )
+                ],
+                evidence_tally={"MEASURED": 4, "CALCULATED": 2},
+            ),
+            validation_summary=ValidationSummary(2, 2, 0, 0, 0, 0),
+        )
+        base.update(overrides)
+        return ScientificRunResult(**base)
+
+    def _make_real_thermal_result(self):
+        def pp(name, val, unit):
+            return ProvenancedParameter(
+                parameter_name=name,
+                value=val,
+                unit=unit,
+                source_class=ParameterSourceClass.FACTORY_TEST,
+                reference_document="FAT-S352",
+                is_verified=True,
+                applicable_asset_id=self.asset_id,
+            )
+
+        params = ThermalModelParameters(
+            rated_top_oil_rise_k=pp("rated_top_oil_rise_k", 55.0, "K"),
+            rated_hot_spot_rise_k=pp("rated_hot_spot_rise_k", 25.0, "K"),
+            loss_ratio_r=pp("loss_ratio_r", 5.0, ""),
+            oil_exponent_x=pp("oil_exponent_x", 0.8, ""),
+            winding_exponent_y=pp("winding_exponent_y", 0.8, ""),
+            time_constant_oil_hours=pp("time_constant_oil_hours", 3.0, "h"),
+            time_constant_winding_hours=pp("time_constant_winding_hours", 0.1, "h"),
+            reference_life_hours=pp("reference_life_hours", 180000.0, "h"),
+        )
+        lrs = [
+            TransformerLoadingResult(
+                is_computed=True,
+                loading_ratio_pu=Measurement(0.9, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t0),
+                loading_percent=Measurement(90.0, "%", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t0),
+            ),
+            TransformerLoadingResult(
+                is_computed=True,
+                loading_ratio_pu=Measurement(1.0, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t1),
+                loading_percent=Measurement(100.0, "%", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t1),
+            ),
+        ]
+        # Intentionally include trailing non-finite entries to verify RFC 8259 strict JSON safety
+        inp = ThermalAnalysisInput(
+            asset_id=self.asset_id,
+            loading_results=lrs,
+            thermal_parameters=params,
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=[30.0, 30.0, float("nan"), float("inf"), float("-inf")],
+            measured_top_oil_series=[85.0, 85.0],
+            measured_hot_spot_series=[110.0, 110.0],
+            continuity_tolerance_seconds=7200.0,
+        )
+        res, _ = ThermalCalculationEngine().analyze_batch(inp)
+        return res[0]
+
+    def _make_real_imbalance_result(self):
+        v_tp = ThreePhaseQuantity.from_phasors(
+            Measurement(230.0, "V", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(0.0, "deg", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(226.0, "V", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(-121.0, "deg", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(234.0, "V", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(119.5, "deg", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            asset_id=self.asset_id,
+            timestamp=self.t0,
+            phase_sequence=PhaseSequence.ABC,
+        )
+        i_tp = ThreePhaseQuantity.from_phasors(
+            Measurement(100.0, "A", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(-10.0, "deg", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(112.0, "A", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(-130.0, "deg", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(95.0, "A", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            Measurement(110.0, "deg", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, self.t0),
+            asset_id=self.asset_id,
+            timestamp=self.t0,
+            phase_sequence=PhaseSequence.ABC,
+        )
+        features = ElectricalFeaturesResult(
+            is_computed=True,
+            v_a_rms=v_tp.phase_a.magnitude,
+            v_b_rms=v_tp.phase_b.magnitude,
+            v_c_rms=v_tp.phase_c.magnitude,
+            i_a_rms=i_tp.phase_a.magnitude,
+            i_b_rms=i_tp.phase_b.magnitude,
+            i_c_rms=i_tp.phase_c.magnitude,
+        )
+        loading = TransformerLoadingResult(
+            is_computed=True,
+            loading_ratio_pu=Measurement(0.8, "pu", EvidenceClassification.CALCULATED, MeasurementQuality.GOOD, self.t0),
+        )
+        inp = PhaseImbalanceInput(
+            features=features,
+            loading=loading,
+            asset_spec=self.spec,
+            voltage_three_phase=v_tp,
+            current_three_phase=i_tp,
+        )
+        res, _ = PhaseImbalanceEngine().compute_imbalance(inp)
+        return res
+
+    def test_full_real_step5_and_step6_serialization_is_lossless_and_strict_json(self):
+        thermal_res = self._make_real_thermal_result()
+        imb_res = self._make_real_imbalance_result()
+        run_issue_none_ts = ProcessingIssue(
+            stage="pipeline", severity=IssueSeverity.INFO, code="I_RUN", message="no ts", timestamp=None
+        )
+        meta_meas = Measurement(
+            value=10.0,
+            unit="kW",
+            evidence=EvidenceClassification.MEASURED,
+            quality=MeasurementQuality.GOOD,
+            timestamp=self.t0,
+            metadata={"ts": self.t0, "ev": EvidenceClassification.INFERRED, "pair": (1, 2), "z": complex(3.0, -4.0)},
+        )
+        features = ElectricalFeaturesResult(
+            is_computed=True,
+            active_power_kw=meta_meas,
+            calculation_provenance={"note_tuple": ("a", EvidenceClassification.CALCULATED)},
+        )
+        run = self._make_run(
+            electrical_features=features,
+            thermal_state=thermal_res,
+            phase_imbalance=imb_res,
+            issues=[run_issue_none_ts],
+        )
+
+        d = run.to_dict()
+        # Strict RFC 8259 JSON encoding MUST succeed (allow_nan=False)
+        encoded = json.dumps(d, allow_nan=False)
+        round_tripped = json.loads(encoded)
+        self.assertEqual(round_tripped["asset_id"], self.asset_id)
+
+        # 1. All 26 ThermalStateResult fields survive
+        ts_fields = {f.name for f in fields(ThermalStateResult)}
+        self.assertEqual(len(ts_fields), 26)
+        self.assertEqual(set(d["thermal_state"].keys()), ts_fields)
+        self.assertEqual(d["thermal_state"]["timestamp"], self.t0.isoformat())
+        self.assertEqual(d["thermal_state"]["asset_id"], self.asset_id)
+        self.assertEqual(d["thermal_state"]["insulation_system"], "THERMALLY_UPGRADED_PAPER")
+        self.assertEqual(d["thermal_state"]["thermal_model_standard"], "IEEE")
+        self.assertEqual(d["thermal_state"]["aging_standard"], "IEEE")
+        self.assertEqual(d["thermal_state"]["faa_reference_temperature_c"], 110.0)
+        self.assertEqual(d["thermal_state"]["v_reference_temperature_c"], 110.0)
+        self.assertIsNotNone(d["thermal_state"]["cumulative_aging_hours"])
+        fwd = d["thermal_state"]["forward_interval_result"]
+        self.assertEqual(
+            set(fwd.keys()),
+            {"timestamp_start", "timestamp_end", "duration_hours", "equivalent_aging_hours", "is_continuity_break", "is_quarantined"},
+        )
+        self.assertEqual(fwd["timestamp_start"], self.t0.isoformat())
+        self.assertEqual(fwd["timestamp_end"], self.t1.isoformat())
+        # Thermal issues preserve nullable timestamp
+        self.assertTrue(len(d["thermal_state"]["issues"]) >= 1)
+        self.assertTrue(any(i["timestamp"] is None for i in d["thermal_state"]["issues"]))
+        # Non-finite unmatched trailing entries encoded using tagged objects
+        trailing = d["thermal_state"]["calculation_provenance"]["series_length_mismatches"]["ambient_temperature_series"]["unmatched_trailing_entries"]
+        self.assertEqual(
+            trailing,
+            [{"$number": "NaN"}, {"$number": "Infinity"}, {"$number": "-Infinity"}],
+        )
+
+        # 2. All 15 PhaseImbalanceResult fields survive
+        pi_fields = {f.name for f in fields(PhaseImbalanceResult)}
+        self.assertEqual(len(pi_fields), 15)
+        self.assertEqual(set(d["phase_imbalance"].keys()), pi_fields)
+        self.assertEqual(d["phase_imbalance"]["timestamp"], self.t0.isoformat())
+        self.assertEqual(d["phase_imbalance"]["asset_id"], self.asset_id)
+        self.assertIsNotNone(d["phase_imbalance"]["calculation_provenance"])
+        # Nested imbalance dataclasses
+        v_mag = d["phase_imbalance"]["voltage_magnitude_imbalance"]
+        self.assertEqual(v_mag["quantity_type"], "VOLTAGE")
+        self.assertIn("A", v_mag["deviations_signed"])
+        v_sym = d["phase_imbalance"]["voltage_symmetrical_components"]
+        self.assertEqual(v_sym["phase_sequence"], "ABC")
+        self.assertEqual(v_sym["evidence"], "CALCULATED")
+        self.assertIn("real", v_sym["positive_sequence"])
+        self.assertEqual(v_sym["positive_sequence"]["angle_convention"], "COSINE_REFERENCE")
+        i_sym = d["phase_imbalance"]["current_symmetrical_components"]
+        self.assertIsNotNone(i_sym["neutral_current"])
+        der = d["phase_imbalance"]["derating_assessment"]
+        self.assertIsInstance(der["method_applied"], str)
+        self.assertIn("status", der)
+        self.assertIsInstance(d["phase_imbalance"]["issues"], list)
+
+        # 3. Provenance associated_target preserved on assumptions_applied
+        self.assertEqual(
+            d["provenance"]["assumptions_applied"][0]["standard_reference"]["associated_target"],
+            "ambient_temp_c",
+        )
+        self.assertEqual(
+            d["provenance"]["assumptions_applied"][0]["assumed_value"],
+            [30.0, {"$number": "NaN"}, {"real": 1.0, "imag": {"$number": "Infinity"}}],
+        )
+
+        # 4. Run-level issue & nested metadata/provenance conversions
+        self.assertIsNone(d["issues"][0]["timestamp"])
+        meta = d["electrical_features"]["active_power_kw"]["metadata"]
+        self.assertEqual(meta["ts"], self.t0.isoformat())
+        self.assertEqual(meta["ev"], "INFERRED")
+        self.assertEqual(meta["pair"], [1, 2])
+        self.assertEqual(meta["z"], {"real": 3.0, "imag": -4.0})
+        self.assertEqual(
+            d["electrical_features"]["calculation_provenance"]["note_tuple"],
+            ["a", "CALCULATED"],
+        )
+
+        # 5. Returned mutable containers do not alias source objects
+        d["electrical_features"]["active_power_kw"]["metadata"]["pair"].append(999)
+        self.assertEqual(meta_meas.metadata["pair"], (1, 2))
+        d["provenance"]["evidence_tally"]["MEASURED"] = 999
+        self.assertEqual(run.provenance.evidence_tally["MEASURED"], 4)
+        d["phase_imbalance"]["calculation_provenance"]["mutated"] = True
+        self.assertNotIn("mutated", imb_res.calculation_provenance)
+
+    def test_optional_none_subresults_and_nullable_timestamps(self):
+        run = self._make_run(
+            thermal_state=ThermalStateResult(is_computed=False, timestamp=None, asset_id=None),
+            phase_imbalance=PhaseImbalanceResult(is_computed=False, timestamp=None, asset_id=None),
+        )
+        d = run.to_dict()
+        self.assertIsNone(d["electrical_features"])
+        self.assertIsNone(d["transformer_loading"])
+        self.assertIsNone(d["anomaly_assessment"])
+        self.assertIsNone(d["decision_intelligence"])
+        self.assertIsNone(d["thermal_state"]["timestamp"])
+        self.assertIsNone(d["thermal_state"]["forward_interval_result"])
+        self.assertIsNone(d["phase_imbalance"]["timestamp"])
+        self.assertIsNone(d["phase_imbalance"]["derating_assessment"])
+        json.dumps(d, allow_nan=False)
+
+    def test_serialization_rejects_unsupported_types_non_str_keys_and_cycles(self):
+        class CustomObject:
+            pass
+
+        with self.assertRaises(TypeError):
+            _to_json_compatible(CustomObject())
+
+        with self.assertRaises(TypeError):
+            _to_json_compatible({1: "non-string-key"})
+
+        with self.assertRaises(TypeError):
+            _to_json_compatible({EvidenceClassification.MEASURED: 1})
+
+        plain_out = _to_json_compatible({"ok_key": 42})
+        self.assertEqual(plain_out, {"ok_key": 42})
+        self.assertIs(type(next(iter(plain_out.keys()))), str)
+
+        cyc_dict = {}
+        cyc_dict["self"] = cyc_dict
+        with self.assertRaises(ValueError):
+            _to_json_compatible(cyc_dict)
+
+        cyc_list = []
+        cyc_list.append(cyc_list)
+        with self.assertRaises(ValueError):
+            _to_json_compatible(cyc_list)
+
+        # Shared non-circular DAG reference MUST succeed without aliasing
+        shared = {"k": 1}
+        out = _to_json_compatible({"a": shared, "b": shared})
+        out["a"]["k"] = 2
+        self.assertEqual(out["b"]["k"], 1)
 
 
 if __name__ == "__main__":
