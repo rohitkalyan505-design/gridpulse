@@ -1,0 +1,921 @@
+"""
+GridPulse — Deterministic Scientific Pipeline Orchestrator (Steps 1–6)
+Connects existing validated ingestion, validation, electrical feature, loading,
+phase imbalance, and thermal engines without duplicating scientific formulas,
+mutating engine outputs, inventing missing data, or calling external APIs/LLMs.
+"""
+
+from collections import Counter
+from dataclasses import fields, is_dataclass
+from datetime import datetime
+from enum import Enum
+import hashlib
+import json
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+
+from scientific.contracts.enums import (
+    EvidenceClassification,
+    IssueSeverity,
+    MeasurementQuality,
+)
+from scientific.contracts.issues import ERR_ASSET_ID_MISMATCH, ProcessingIssue
+from scientific.contracts.measurement import (
+    Measurement,
+    _validate_strict_utc_timestamp,
+    is_finite_real,
+)
+from scientific.contracts.provenance import ProvenanceMetadata, compute_telemetry_digest
+from scientific.contracts.results import (
+    ElectricalFeaturesResult,
+    PhaseImbalanceResult,
+    ThermalStateResult,
+    TransformerLoadingResult,
+    ValidationSummary,
+    _to_json_compatible,
+)
+from scientific.features.engine import ElectricalCalculationEngine
+from scientific.features.loading import (
+    calculate_batch_loading,
+    calculate_record_loading,
+)
+from scientific.imbalance.contracts import PhaseImbalanceInput
+from scientific.imbalance.engine import PhaseImbalanceEngine
+from scientific.ingestion.contracts import RawTelemetryBatch
+from scientific.ingestion.parser import parse_raw_telemetry_batch_with_issues
+from scientific.pipeline.contracts import (
+    ScientificPipelineConfig,
+    ScientificPipelineResult,
+)
+from scientific.thermal.contracts import ThermalAnalysisInput
+from scientific.thermal.engine import ThermalCalculationEngine
+from scientific.validation.contracts import ValidatedTelemetryBatch
+from scientific.validation.engine import TelemetryValidator
+
+STAGE_NAME = "pipeline"
+
+
+def _is_valid_asset_id(asset_id: Any) -> bool:
+    """True iff asset_id is a non-empty string with no leading/trailing whitespace."""
+    return isinstance(asset_id, str) and bool(asset_id) and asset_id == asset_id.strip()
+
+
+def _compute_canonical_digest(raw_input: Any) -> Tuple[str, Optional[ProcessingIssue]]:
+    """
+    Computes a deterministic SHA-256 hex digest using the existing
+    compute_telemetry_digest() contract over canonical UTF-8 JSON bytes.
+    """
+    try:
+        json_obj = _to_json_compatible(raw_input)
+        canonical_bytes = json.dumps(
+            json_obj,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        return compute_telemetry_digest(canonical_bytes), None
+    except (TypeError, ValueError) as ex:
+        # Preserve deterministic digest without raising before structured failure reporting
+        fallback_bytes = repr(raw_input).encode("utf-8", errors="replace")
+        return (
+            compute_telemetry_digest(fallback_bytes),
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_NON_CANONICAL_INPUT",
+                message=f"Input payload could not be canonicalized to strict JSON: {ex}",
+                field_name="raw_input",
+                timestamp=None,
+            ),
+        )
+
+
+def _canonicalize_config_key(key: Any) -> str:
+    """
+    Produces an unambiguous deterministic string key for configuration mappings
+    (including datetime sidecar keys, Enum keys such as MeasurementType, and
+    numeric curve keys such as manufacturer_curve_points).
+    Rejects non-UTC datetimes and unsupported key types.
+    """
+    if isinstance(key, Enum):
+        return f"enum:{type(key).__module__}.{type(key).__qualname__}:{key.name}={json.dumps(_to_json_compatible(key.value), sort_keys=True)}"
+    if isinstance(key, bool):
+        return f"bool:{key}"
+    if isinstance(key, datetime):
+        _validate_strict_utc_timestamp(key, "config mapping datetime key")
+        return f"datetime:{key.isoformat()}"
+    if type(key) is str:
+        return f"str:{key}"
+    if type(key) is int:
+        return f"int:{key}"
+    if type(key) is float:
+        return f"float:{json.dumps(_to_json_compatible(key), sort_keys=True)}"
+    raise TypeError(
+        f"Unsupported configuration dictionary key type for canonical digest: {type(key).__name__} ({key!r})."
+    )
+
+
+def _canonicalize_config_value(value: Any, _active_ids: Optional[Set[int]] = None) -> Any:
+    """
+    Deterministically canonicalizes result-affecting pipeline configuration values
+    into strict JSON primitives without weakening _to_json_compatible().
+    - Captures every field of dataclasses (never silently drops fields).
+    - Normalizes mapping keys unambiguously (sorted order).
+    - Preserves list/tuple order where sequence or chronology matters.
+    - Sorts set/frozenset elements deterministically.
+    - Rejects non-serializable values and circular references explicitly.
+    """
+    if value is None or isinstance(value, (bool, str, int, float, complex, datetime, Enum)):
+        if isinstance(value, datetime):
+            _validate_strict_utc_timestamp(value, "config datetime value")
+        return _to_json_compatible(value)
+
+    active = _active_ids if _active_ids is not None else set()
+    obj_id = id(value)
+    if obj_id in active:
+        raise ValueError(f"Circular reference detected in configuration: {type(value).__name__}.")
+
+    if isinstance(value, dict):
+        active.add(obj_id)
+        try:
+            out: Dict[str, Any] = {}
+            for k, v in value.items():
+                ck = _canonicalize_config_key(k)
+                if ck in out:
+                    raise ValueError(f"Duplicate canonicalized configuration key: {ck!r}.")
+                out[ck] = _canonicalize_config_value(v, active)
+            return {k: out[k] for k in sorted(out)}
+        finally:
+            active.discard(obj_id)
+
+    if isinstance(value, (list, tuple)):
+        active.add(obj_id)
+        try:
+            return [_canonicalize_config_value(item, active) for item in value]
+        finally:
+            active.discard(obj_id)
+
+    if isinstance(value, (set, frozenset)):
+        active.add(obj_id)
+        try:
+            encoded_items = [
+                json.dumps(_canonicalize_config_value(item, active), sort_keys=True, separators=(",", ":"), allow_nan=False)
+                for item in value
+            ]
+            return {"__set__": sorted(encoded_items)}
+        finally:
+            active.discard(obj_id)
+
+    if is_dataclass(value) and not isinstance(value, type):
+        active.add(obj_id)
+        try:
+            return {
+                "__type__": f"{type(value).__module__}.{type(value).__qualname__}",
+                "fields": {
+                    f.name: _canonicalize_config_value(getattr(value, f.name), active)
+                    for f in fields(value)
+                },
+            }
+        finally:
+            active.discard(obj_id)
+
+    raise TypeError(
+        f"Unsupported object type in pipeline configuration for canonical digest: {type(value).__name__}."
+    )
+
+
+def _compute_config_digest(config: ScientificPipelineConfig) -> str:
+    """
+    Computes a deterministic SHA-256 hex digest covering every result-affecting
+    field of ScientificPipelineConfig while explicitly excluding execution_timestamp.
+    """
+    result_affecting_fields = {
+        f.name: _canonicalize_config_value(getattr(config, f.name))
+        for f in fields(config)
+        if f.name != "execution_timestamp"
+    }
+    canonical_bytes = json.dumps(
+        result_affecting_fields,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
+def _compute_deterministic_run_id(
+    telemetry_digest: str,
+    config_digest: str,
+    asset_id: Optional[str],
+    pipeline_version: str,
+    window_start: Optional[datetime],
+    window_end: Optional[datetime],
+) -> str:
+    """
+    Derives a deterministic run identifier from canonical telemetry digest,
+    canonical configuration digest, asset identity, pipeline version, and
+    time-window identity. Explicitly excludes execution_timestamp.
+    """
+    identity_payload = {
+        "telemetry_digest": telemetry_digest,
+        "config_digest": config_digest,
+        "asset_id": asset_id,
+        "pipeline_version": pipeline_version,
+        "time_window_start": window_start.isoformat() if window_start is not None else None,
+        "time_window_end": window_end.isoformat() if window_end is not None else None,
+    }
+    encoded = json.dumps(identity_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"run-{hashlib.sha256(encoded).hexdigest()[:24]}"
+
+
+def _collect_evidence_counts(obj: Any, counts: Counter, seen: Set[int]) -> None:
+    """Recursively tallies EvidenceClassification values on Measurement objects."""
+    if obj is None or isinstance(obj, (bool, str, int, float, complex, datetime)):
+        return
+    obj_id = id(obj)
+    if obj_id in seen:
+        return
+    if isinstance(obj, Measurement):
+        seen.add(obj_id)
+        counts[obj.evidence.value] += 1
+        return
+    if isinstance(obj, ProcessingIssue):
+        return
+    if isinstance(obj, (list, tuple)):
+        seen.add(obj_id)
+        for item in obj:
+            _collect_evidence_counts(item, counts, seen)
+        return
+    if isinstance(obj, dict):
+        seen.add(obj_id)
+        for val in obj.values():
+            _collect_evidence_counts(val, counts, seen)
+        return
+    if is_dataclass(obj) and not isinstance(obj, type):
+        seen.add(obj_id)
+        for f in fields(obj):
+            if f.name == "issues":
+                continue
+            _collect_evidence_counts(getattr(obj, f.name), counts, seen)
+
+
+def _build_evidence_tally(
+    features: List[ElectricalFeaturesResult],
+    record_loadings: List[TransformerLoadingResult],
+    batch_loading: Optional[TransformerLoadingResult],
+    phase_imbalances: List[PhaseImbalanceResult],
+    thermal_states: List[ThermalStateResult],
+) -> Dict[str, int]:
+    """Builds a deterministic sorted evidence classification tally."""
+    counts: Counter = Counter()
+    seen: Set[int] = set()
+    _collect_evidence_counts(features, counts, seen)
+    _collect_evidence_counts(record_loadings, counts, seen)
+    _collect_evidence_counts(batch_loading, counts, seen)
+    _collect_evidence_counts(phase_imbalances, counts, seen)
+    _collect_evidence_counts(thermal_states, counts, seen)
+    return {k: counts[k] for k in sorted(counts)}
+
+
+def _build_provenance(
+    config: ScientificPipelineConfig,
+    telemetry_digest: str,
+    asset_id: Optional[str],
+    evidence_tally: Dict[str, int],
+) -> Optional[ProvenanceMetadata]:
+    """Constructs ProvenanceMetadata only when asset_id satisfies the contract."""
+    if not _is_valid_asset_id(asset_id):
+        return None
+    return ProvenanceMetadata(
+        pipeline_version=config.pipeline_version,
+        execution_timestamp=config.execution_timestamp,
+        telemetry_digest=telemetry_digest,
+        asset_id=asset_id,
+        standards_referenced=list(config.standards_referenced),
+        assumptions_applied=list(config.assumptions_applied),
+        evidence_tally=evidence_tally,
+    )
+
+
+def _find_duplicate_timestamps(validated_batch: ValidatedTelemetryBatch) -> Set[datetime]:
+    """Returns UTC timestamps appearing more than once in validated_batch.records."""
+    counts: Counter = Counter(rec.timestamp for rec in validated_batch.records)
+    return {ts for ts, count in counts.items() if count > 1}
+
+
+def _extract_thermal_series(
+    validated_batch: ValidatedTelemetryBatch,
+    config: ScientificPipelineConfig,
+    duplicate_timestamps: Set[datetime],
+    issues: List[ProcessingIssue],
+) -> Tuple[
+    List[Optional[float]],
+    Optional[List[Optional[float]]],
+    Optional[List[Optional[float]]],
+]:
+    """
+    Extracts ambient, optional top-oil, and optional hot-spot series aligned by
+    exact strict-UTC timestamp with validated_batch.records.
+
+    Founder-approved Decision #4:
+    Only ambient_temp measurements with quality == GOOD (and non-UNKNOWN evidence,
+    exact unit 'degC', finite non-bool value) enter the float-only thermal series.
+    SUSPECT and unusable measurements are excluded as None and reported explicitly.
+    """
+    thermal_cfg = config.thermal_config
+    assert thermal_cfg is not None
+
+    amb_sidecar = thermal_cfg.ambient_temp_by_ts
+    oil_sidecar = thermal_cfg.top_oil_temp_by_ts
+    hs_sidecar = thermal_cfg.hot_spot_temp_by_ts
+
+    ambient_series: List[Optional[float]] = []
+    top_oil_series: Optional[List[Optional[float]]] = [] if oil_sidecar is not None else None
+    hot_spot_series: Optional[List[Optional[float]]] = [] if hs_sidecar is not None else None
+
+    for rec in validated_batch.records:
+        ts = rec.timestamp
+        is_ambiguous_ts = ts in duplicate_timestamps
+
+        # Ambient temperature resolution
+        if amb_sidecar is not None and ts in amb_sidecar:
+            if is_ambiguous_ts:
+                ambient_series.append(None)
+                issues.append(
+                    ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
+                        message=(
+                            f"Cannot align ambient_temp_by_ts sidecar at duplicate timestamp "
+                            f"{ts.isoformat()}."
+                        ),
+                        field_name="ambient_temp_by_ts",
+                        timestamp=ts,
+                    )
+                )
+            else:
+                ambient_series.append(amb_sidecar[ts])
+        else:
+            amb_meas = rec.ambient_temp
+            if amb_meas is None or amb_meas.quality == MeasurementQuality.MISSING:
+                ambient_series.append(None)
+            elif (
+                amb_meas.quality == MeasurementQuality.GOOD
+                and amb_meas.evidence != EvidenceClassification.UNKNOWN
+                and amb_meas.unit == "degC"
+                and is_finite_real(amb_meas.value)
+            ):
+                ambient_series.append(float(amb_meas.value))
+            else:
+                ambient_series.append(None)
+                issues.append(
+                    ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.WARNING,
+                        code="WARN_AMBIENT_TEMP_EXCLUDED",
+                        message=(
+                            f"Excluded ambient_temp at {ts.isoformat()} from float-only thermal input "
+                            f"(quality={amb_meas.quality.value}, evidence={amb_meas.evidence.value}, "
+                            f"unit={amb_meas.unit!r}). Only GOOD degC measurements are accepted."
+                        ),
+                        field_name="ambient_temp",
+                        timestamp=ts,
+                    )
+                )
+
+        # Optional measured top-oil sidecar
+        if top_oil_series is not None and oil_sidecar is not None:
+            if ts in oil_sidecar and is_ambiguous_ts:
+                top_oil_series.append(None)
+                issues.append(
+                    ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
+                        message=(
+                            f"Cannot align top_oil_temp_by_ts sidecar at duplicate timestamp "
+                            f"{ts.isoformat()}."
+                        ),
+                        field_name="top_oil_temp_by_ts",
+                        timestamp=ts,
+                    )
+                )
+            else:
+                top_oil_series.append(oil_sidecar.get(ts))
+
+        # Optional measured hot-spot sidecar
+        if hot_spot_series is not None and hs_sidecar is not None:
+            if ts in hs_sidecar and is_ambiguous_ts:
+                hot_spot_series.append(None)
+                issues.append(
+                    ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
+                        message=(
+                            f"Cannot align hot_spot_temp_by_ts sidecar at duplicate timestamp "
+                            f"{ts.isoformat()}."
+                        ),
+                        field_name="hot_spot_temp_by_ts",
+                        timestamp=ts,
+                    )
+                )
+            else:
+                hot_spot_series.append(hs_sidecar.get(ts))
+
+    return ambient_series, top_oil_series, hot_spot_series
+
+
+def _fail_closed_result(
+    telemetry_digest: str,
+    config_digest: str,
+    config: ScientificPipelineConfig,
+    asset_id: Optional[str],
+    issues: List[ProcessingIssue],
+    stage_status: Dict[str, str],
+    validation_summary: Optional[ValidationSummary] = None,
+) -> ScientificPipelineResult:
+    """Constructs a structured fail-closed ScientificPipelineResult."""
+    run_id = _compute_deterministic_run_id(
+        telemetry_digest=telemetry_digest,
+        config_digest=config_digest,
+        asset_id=asset_id,
+        pipeline_version=config.pipeline_version,
+        window_start=None,
+        window_end=None,
+    )
+    provenance = _build_provenance(
+        config=config,
+        telemetry_digest=telemetry_digest,
+        asset_id=asset_id,
+        evidence_tally={},
+    )
+    return ScientificPipelineResult(
+        run_id=run_id,
+        asset_id=asset_id,
+        time_window_start=None,
+        time_window_end=None,
+        pipeline_version=config.pipeline_version,
+        provenance=provenance,
+        validation_summary=validation_summary,
+        issues=issues,
+        stage_status=stage_status,
+    )
+
+
+def run_scientific_pipeline(
+    raw_input: Union[Dict[str, Any], RawTelemetryBatch],
+    config: ScientificPipelineConfig,
+) -> ScientificPipelineResult:
+    """
+    Executes the deterministic GridPulse scientific pipeline (Steps 1–6) using
+    existing validated engines without duplicating formulas or inventing data.
+    """
+    if not isinstance(config, ScientificPipelineConfig):
+        raise TypeError("config must be a ScientificPipelineConfig instance.")
+    # Defensive strict UTC check in case caller bypassed dataclass construction
+    _validate_strict_utc_timestamp(config.execution_timestamp, "execution_timestamp")
+
+    issues: List[ProcessingIssue] = []
+    stage_status: Dict[str, str] = {
+        "ingestion": "PENDING",
+        "validation": "PENDING",
+        "features": "PENDING",
+        "loading": "PENDING",
+        "phase_imbalance": "PENDING",
+        "thermal": "PENDING",
+    }
+
+    # 0. Canonical telemetry digest (raw telemetry only) & canonical config digest
+    telemetry_digest, digest_issue = _compute_canonical_digest(raw_input)
+    if digest_issue is not None:
+        issues.append(digest_issue)
+    config_digest = _compute_config_digest(config)
+
+    # 1. Ingestion (dict payload -> RawTelemetryBatch, or accept pre-parsed RawTelemetryBatch)
+    raw_batch: Optional[RawTelemetryBatch] = None
+    if isinstance(raw_input, dict):
+        raw_batch, parse_issues = parse_raw_telemetry_batch_with_issues(
+            raw_input,
+            strict=config.strict_parsing,
+        )
+        issues.extend(parse_issues)
+        if raw_batch is None:
+            stage_status["ingestion"] = "FAILED_CLOSED"
+            for st in ("validation", "features", "loading", "phase_imbalance", "thermal"):
+                stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+            return _fail_closed_result(
+                telemetry_digest=telemetry_digest,
+                config_digest=config_digest,
+                config=config,
+                asset_id=None,
+                issues=issues,
+                stage_status=stage_status,
+            )
+        stage_status["ingestion"] = "COMPLETED"
+    elif isinstance(raw_input, RawTelemetryBatch):
+        raw_batch = raw_input
+        stage_status["ingestion"] = "PROVIDED_BATCH"
+    else:
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.CRITICAL,
+                code="ERR_INVALID_PAYLOAD",
+                message=(
+                    f"raw_input must be a dict payload or RawTelemetryBatch, "
+                    f"got {type(raw_input).__name__}."
+                ),
+                field_name="raw_input",
+                timestamp=None,
+            )
+        )
+        stage_status["ingestion"] = "FAILED_CLOSED"
+        for st in ("validation", "features", "loading", "phase_imbalance", "thermal"):
+            stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        return _fail_closed_result(
+            telemetry_digest=telemetry_digest,
+            config_digest=config_digest,
+            config=config,
+            asset_id=None,
+            issues=issues,
+            stage_status=stage_status,
+        )
+
+    # 2. Pipeline boundary guards: strict asset identity & strict UTC timestamps
+    batch_asset_id = raw_batch.asset_id
+    if not _is_valid_asset_id(batch_asset_id):
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.CRITICAL,
+                code=ERR_ASSET_ID_MISMATCH,
+                message=f"RawTelemetryBatch has invalid asset_id {batch_asset_id!r}.",
+                field_name="asset_id",
+                timestamp=None,
+            )
+        )
+        stage_status["validation"] = "FAILED_CLOSED"
+        for st in ("features", "loading", "phase_imbalance", "thermal"):
+            stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        return _fail_closed_result(
+            telemetry_digest=telemetry_digest,
+            config_digest=config_digest,
+            config=config,
+            asset_id=None,
+            issues=issues,
+            stage_status=stage_status,
+        )
+
+    if config.asset_spec is not None:
+        if not _is_valid_asset_id(config.asset_spec.asset_id) or config.asset_spec.asset_id != batch_asset_id:
+            issues.append(
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=(
+                        f"Batch asset_id {batch_asset_id!r} does not match "
+                        f"TransformerAssetSpec asset_id {config.asset_spec.asset_id!r}."
+                    ),
+                    field_name="asset_id",
+                    timestamp=None,
+                )
+            )
+            stage_status["validation"] = "FAILED_CLOSED"
+            for st in ("features", "loading", "phase_imbalance", "thermal"):
+                stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+            return _fail_closed_result(
+                telemetry_digest=telemetry_digest,
+                config=config,
+                asset_id=batch_asset_id,
+                issues=issues,
+                stage_status=stage_status,
+            )
+
+    boundary_failed = False
+    for idx, rec in enumerate(raw_batch.records):
+        if not _is_valid_asset_id(rec.asset_id) or rec.asset_id != batch_asset_id:
+            issues.append(
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=(
+                        f"Record at index {idx} has asset_id {rec.asset_id!r}, "
+                        f"which does not match batch asset_id {batch_asset_id!r}."
+                    ),
+                    field_name=f"records[{idx}].asset_id",
+                    timestamp=None,
+                )
+            )
+            boundary_failed = True
+        try:
+            _validate_strict_utc_timestamp(rec.timestamp, f"records[{idx}].timestamp")
+        except ValueError as ex:
+            issues.append(
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code="ERR_NON_UTC_TIMESTAMP",
+                    message=str(ex),
+                    field_name=f"records[{idx}].timestamp",
+                    timestamp=None,
+                )
+            )
+            boundary_failed = True
+    if boundary_failed:
+        stage_status["validation"] = "FAILED_CLOSED"
+        for st in ("features", "loading", "phase_imbalance", "thermal"):
+            stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        return _fail_closed_result(
+            telemetry_digest=telemetry_digest,
+            config_digest=config_digest,
+            config=config,
+            asset_id=batch_asset_id,
+            issues=issues,
+            stage_status=stage_status,
+        )
+
+    # 3. Telemetry Validation (Step 2)
+    validator = TelemetryValidator(config=config.validation_config, asset_spec=config.asset_spec)
+    validated_batch, val_issues = validator.validate_batch(raw_batch)
+    issues.extend(val_issues)
+    stage_status["validation"] = "COMPLETED"
+
+    if not validated_batch.records:
+        for st in ("features", "loading", "phase_imbalance", "thermal"):
+            stage_status[st] = "SKIPPED_EMPTY_BATCH"
+        return _fail_closed_result(
+            telemetry_digest=telemetry_digest,
+            config_digest=config_digest,
+            config=config,
+            asset_id=batch_asset_id,
+            issues=issues,
+            stage_status=stage_status,
+            validation_summary=validated_batch.validation_summary,
+        )
+
+    # Enforce strict UTC on validated record timestamps as well
+    window_start = validated_batch.records[0].timestamp
+    window_end = validated_batch.records[-1].timestamp
+    duplicate_timestamps = _find_duplicate_timestamps(validated_batch)
+
+    # 4. Deterministic Electrical Calculations (Step 3)
+    feature_engine = ElectricalCalculationEngine(asset_spec=config.asset_spec)
+    features_list, feat_issues = feature_engine.compute_batch_features(validated_batch)
+    issues.extend(feat_issues)
+
+    if not features_list or len(features_list) != len(validated_batch.records):
+        stage_status["features"] = "FAILED_CLOSED"
+        for st in ("loading", "phase_imbalance", "thermal"):
+            stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        run_id = _compute_deterministic_run_id(
+            telemetry_digest,
+            config_digest,
+            batch_asset_id,
+            config.pipeline_version,
+            window_start,
+            window_end,
+        )
+        return ScientificPipelineResult(
+            run_id=run_id,
+            asset_id=batch_asset_id,
+            time_window_start=window_start,
+            time_window_end=window_end,
+            pipeline_version=config.pipeline_version,
+            provenance=_build_provenance(config, telemetry_digest, batch_asset_id, {}),
+            validation_summary=validated_batch.validation_summary,
+            issues=issues,
+            stage_status=stage_status,
+        )
+    stage_status["features"] = "COMPLETED"
+
+    # 5. Transformer Loading (Step 4 — per-record aligned + aggregate batch)
+    record_loadings: List[TransformerLoadingResult] = []
+    batch_loading: Optional[TransformerLoadingResult] = None
+    if config.asset_spec is None:
+        stage_status["loading"] = "SKIPPED_MISSING_ASSET_SPEC"
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.INFO,
+                code="INFO_STAGE_SKIPPED",
+                message="Step 4 (loading) skipped: TransformerAssetSpec was not provided.",
+                field_name="asset_spec",
+                timestamp=None,
+            )
+        )
+    else:
+        for rec, feat in zip(validated_batch.records, features_list):
+            rec_load, rec_load_issues = calculate_record_loading(
+                apparent_power=feat.apparent_power_kva,
+                asset_spec=config.asset_spec,
+                timestamp=rec.timestamp,
+            )
+            issues.extend(rec_load_issues)
+            if rec_load is not None:
+                record_loadings.append(rec_load)
+            else:
+                # Preserve chronological slot with explicit MISSING loading (never fabricate 0.0)
+                record_loadings.append(
+                    TransformerLoadingResult(
+                        is_computed=False,
+                        loading_ratio_pu=Measurement.create_missing(
+                            unit="pu",
+                            timestamp=rec.timestamp,
+                            reason="Record loading unavailable from upstream apparent power",
+                        ),
+                    )
+                )
+
+        batch_loading, batch_load_issues = calculate_batch_loading(
+            features_list=features_list,
+            asset_spec=config.asset_spec,
+            nominal_interval_seconds=validated_batch.nominal_interval_seconds,
+            max_gap_seconds=config.max_gap_seconds,
+        )
+        issues.extend(batch_load_issues)
+        stage_status["loading"] = "COMPLETED" if batch_loading.is_computed else "FAILED_CLOSED"
+
+    # 6. Phase Imbalance & Symmetrical Components (Step 6)
+    phase_imbalances: List[PhaseImbalanceResult] = []
+    if config.asset_spec is None:
+        stage_status["phase_imbalance"] = "SKIPPED_MISSING_ASSET_SPEC"
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.INFO,
+                code="INFO_STAGE_SKIPPED",
+                message="Step 6 (phase_imbalance) skipped: TransformerAssetSpec was not provided.",
+                field_name="asset_spec",
+                timestamp=None,
+            )
+        )
+    else:
+        imb_cfg = config.imbalance_config
+        v_map = imb_cfg.voltage_phasors_by_ts if imb_cfg is not None else None
+        i_map = imb_cfg.current_phasors_by_ts if imb_cfg is not None else None
+        derating_cfg = imb_cfg.derating_config if imb_cfg is not None else None
+
+        imbalance_inputs: List[PhaseImbalanceInput] = []
+        for idx, (rec, feat) in enumerate(zip(validated_batch.records, features_list)):
+            ts = rec.timestamp
+            is_ambiguous_ts = ts in duplicate_timestamps
+
+            v_tp = None
+            if v_map is not None and ts in v_map:
+                if is_ambiguous_ts:
+                    issues.append(
+                        ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.CRITICAL,
+                            code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
+                            message=(
+                                f"Cannot align voltage_phasors_by_ts sidecar at duplicate timestamp "
+                                f"{ts.isoformat()}."
+                            ),
+                            field_name="voltage_phasors_by_ts",
+                            timestamp=ts,
+                        )
+                    )
+                else:
+                    v_tp = v_map[ts]
+
+            i_tp = None
+            if i_map is not None and ts in i_map:
+                if is_ambiguous_ts:
+                    issues.append(
+                        ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.CRITICAL,
+                            code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
+                            message=(
+                                f"Cannot align current_phasors_by_ts sidecar at duplicate timestamp "
+                                f"{ts.isoformat()}."
+                            ),
+                            field_name="current_phasors_by_ts",
+                            timestamp=ts,
+                        )
+                    )
+                else:
+                    i_tp = i_map[ts]
+
+            rec_loading_for_imb = record_loadings[idx] if idx < len(record_loadings) else None
+            imbalance_inputs.append(
+                PhaseImbalanceInput(
+                    features=feat,
+                    loading=rec_loading_for_imb,
+                    voltage_three_phase=v_tp,
+                    current_three_phase=i_tp,
+                    asset_spec=config.asset_spec,
+                    operational_limits=config.asset_spec.operational_limits,
+                    derating_config=derating_cfg,
+                )
+            )
+
+        imbalance_engine = PhaseImbalanceEngine(
+            asset_spec=config.asset_spec,
+            operational_limits=config.asset_spec.operational_limits,
+        )
+        phase_imbalances, imb_issues = imbalance_engine.compute_batch_imbalance(imbalance_inputs)
+        issues.extend(imb_issues)
+        stage_status["phase_imbalance"] = (
+            "COMPLETED" if any(r.is_computed for r in phase_imbalances) else "FAILED_CLOSED"
+        )
+
+    # 7. Thermal & Insulation-Aging Analysis (Step 5)
+    thermal_states: List[ThermalStateResult] = []
+    if config.thermal_config is None:
+        stage_status["thermal"] = "SKIPPED_MISSING_CONFIG"
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.INFO,
+                code="INFO_STAGE_SKIPPED",
+                message=(
+                    "Step 5 (thermal) skipped: explicit ThermalPipelineConfig "
+                    "(insulation_system, thermal_model_standard, aging_standard) was not provided."
+                ),
+                field_name="thermal_config",
+                timestamp=None,
+            )
+        )
+    elif not record_loadings:
+        stage_status["thermal"] = "SKIPPED_MISSING_ASSET_SPEC"
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.INFO,
+                code="INFO_STAGE_SKIPPED",
+                message="Step 5 (thermal) skipped: per-record loading results unavailable.",
+                field_name="record_loadings",
+                timestamp=None,
+            )
+        )
+    else:
+        amb_series, oil_series, hs_series = _extract_thermal_series(
+            validated_batch=validated_batch,
+            config=config,
+            duplicate_timestamps=duplicate_timestamps,
+            issues=issues,
+        )
+        thermal_input = ThermalAnalysisInput(
+            asset_id=batch_asset_id,
+            loading_results=record_loadings,
+            thermal_parameters=config.thermal_config.thermal_parameters,
+            insulation_system=config.thermal_config.insulation_system,
+            thermal_model_standard=config.thermal_config.thermal_model_standard,
+            aging_standard=config.thermal_config.aging_standard,
+            ambient_temperature_series=amb_series,
+            measured_top_oil_series=oil_series,
+            measured_hot_spot_series=hs_series,
+            initial_prior_thermal_state=config.thermal_config.initial_prior_thermal_state,
+            continuity_tolerance_seconds=config.thermal_config.continuity_tolerance_seconds,
+            asset_spec=config.asset_spec,
+        )
+        thermal_states, thermal_issues = ThermalCalculationEngine().analyze_batch(thermal_input)
+        issues.extend(thermal_issues)
+        stage_status["thermal"] = (
+            "COMPLETED" if any(s.is_computed for s in thermal_states) else "FAILED_CLOSED"
+        )
+
+    # 8. Provenance, Evidence Tally & Deterministic Assembly
+    evidence_tally = _build_evidence_tally(
+        features=features_list,
+        record_loadings=record_loadings,
+        batch_loading=batch_loading,
+        phase_imbalances=phase_imbalances,
+        thermal_states=thermal_states,
+    )
+    provenance = _build_provenance(
+        config=config,
+        telemetry_digest=telemetry_digest,
+        asset_id=batch_asset_id,
+        evidence_tally=evidence_tally,
+    )
+    run_id = _compute_deterministic_run_id(
+        telemetry_digest=telemetry_digest,
+        config_digest=config_digest,
+        asset_id=batch_asset_id,
+        pipeline_version=config.pipeline_version,
+        window_start=window_start,
+        window_end=window_end,
+    )
+
+    return ScientificPipelineResult(
+        run_id=run_id,
+        asset_id=batch_asset_id,
+        time_window_start=window_start,
+        time_window_end=window_end,
+        pipeline_version=config.pipeline_version,
+        provenance=provenance,
+        validation_summary=validated_batch.validation_summary,
+        electrical_features=features_list,
+        record_loadings=record_loadings,
+        batch_loading=batch_loading,
+        phase_imbalances=phase_imbalances,
+        thermal_states=thermal_states,
+        issues=issues,
+        stage_status=stage_status,
+    )
