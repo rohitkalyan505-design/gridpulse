@@ -43,6 +43,7 @@ from scientific.contracts.enums import (
     OverloadSeverity,
 )
 from scientific.contracts.issues import (
+    ERR_ASSET_ID_MISMATCH,
     ERR_CALIBRATION_EXPIRED,
     ERR_INVALID_INPUT_QUALITY,
     ProcessingIssue,
@@ -96,6 +97,11 @@ def _propagate_derived_evidence(evidences: List[EvidenceClassification]) -> Evid
     if any(e == EvidenceClassification.MODELED for e in evidences):
         return EvidenceClassification.MODELED
     return EvidenceClassification.CALCULATED
+
+
+def _is_valid_asset_id(asset_id: Any) -> bool:
+    """Returns True iff asset_id is a non-empty string with no leading/trailing whitespace."""
+    return isinstance(asset_id, str) and bool(asset_id) and asset_id == asset_id.strip()
 
 
 # ==============================================================================
@@ -493,7 +499,56 @@ def calculate_batch_loading(
         # Preserve invalid configuration for diagnostics, do not silently substitute or clamp
         return TransformerLoadingResult(is_computed=False), [thresh_issue]
 
+    if not _is_valid_asset_id(asset_spec.asset_id):
+        all_issues.append(
+            ProcessingIssue(
+                stage="loading_analysis",
+                severity=IssueSeverity.CRITICAL,
+                code=ERR_ASSET_ID_MISMATCH,
+                message=f"TransformerAssetSpec has invalid asset_id {asset_spec.asset_id!r}.",
+                field_name="asset_id",
+                timestamp=None,
+            )
+        )
+        return TransformerLoadingResult(is_computed=False), all_issues
+
     if not features_list:
+        return TransformerLoadingResult(is_computed=False), all_issues
+
+    # Enforce strict batch asset identity homogeneity before any aggregation (Decision C).
+    identity_issues: List[ProcessingIssue] = []
+    for idx, feat in enumerate(features_list):
+        rec_asset_id = feat.asset_id if feat is not None else None
+        if not _is_valid_asset_id(rec_asset_id):
+            identity_issues.append(
+                ProcessingIssue(
+                    stage="loading_analysis",
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=(
+                        f"Feature record at index {idx} has missing or invalid asset_id "
+                        f"({rec_asset_id!r}); expected {asset_spec.asset_id!r}."
+                    ),
+                    field_name="asset_id",
+                    timestamp=None,
+                )
+            )
+        elif rec_asset_id != asset_spec.asset_id:
+            identity_issues.append(
+                ProcessingIssue(
+                    stage="loading_analysis",
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=(
+                        f"Feature record at index {idx} has asset_id {rec_asset_id!r}, "
+                        f"which does not match target asset_spec.asset_id {asset_spec.asset_id!r}."
+                    ),
+                    field_name="asset_id",
+                    timestamp=None,
+                )
+            )
+    if identity_issues:
+        all_issues.extend(identity_issues)
         return TransformerLoadingResult(is_computed=False), all_issues
 
     max_gap = (
@@ -696,6 +751,8 @@ def calculate_batch_loading(
     active_cycle_duration: float = 0.0
     active_cycle_peak_ratio: float = 0.0
     active_cycle_peak_s_kva: float = 0.0
+    active_cycle_qualities: List[MeasurementQuality] = []
+    active_cycle_evidences: List[EvidenceClassification] = []
 
     cycle_index = 1
 
@@ -716,6 +773,8 @@ def calculate_batch_loading(
                 active_cycle_duration = 0.0
                 active_cycle_peak_ratio = l_ratio
                 active_cycle_peak_s_kva = s_kva
+                active_cycle_qualities = [rec["quality"]]
+                active_cycle_evidences = [rec["derived_evidence"]]
         else:
             # Active cycle is running: evaluate forward transition from k-1 to k
             prev_rec = evaluated_records[k - 1]
@@ -736,11 +795,14 @@ def calculate_batch_loading(
 
                 if is_overloaded:
                     # Overload continues at record k
+                    active_cycle_qualities.append(rec["quality"])
+                    active_cycle_evidences.append(rec["derived_evidence"])
                     if l_ratio > active_cycle_peak_ratio:
                         active_cycle_peak_ratio = l_ratio
                         active_cycle_peak_s_kva = s_kva
                 else:
                     # Load dropped to normal/elevated (L_k <= cont_thresh): normal termination
+                    # Decision A: aggregate ONLY overloaded contributing records (exclude terminating normal record).
                     severity = (
                         OverloadSeverity.EMERGENCY_OVERLOAD
                         if active_cycle_peak_ratio > emerg_thresh
@@ -758,10 +820,14 @@ def calculate_batch_loading(
                             peak_apparent_power_kva=active_cycle_peak_s_kva,
                             severity=severity,
                             continuity_break_detected=False,
+                            quality=_worst_quality(active_cycle_qualities),
+                            evidence=_propagate_derived_evidence(active_cycle_evidences),
                         )
                     )
                     active_cycle_start = None
                     active_cycle_last_ts = None
+                    active_cycle_qualities = []
+                    active_cycle_evidences = []
             else:
                 # Continuity broken (gap > max_gap, or current record is bad/missing/unusable)
                 # Close cycle at last valid observed overloaded timestamp
@@ -782,6 +848,8 @@ def calculate_batch_loading(
                         peak_apparent_power_kva=active_cycle_peak_s_kva,
                         severity=severity,
                         continuity_break_detected=True,
+                        quality=_worst_quality(active_cycle_qualities),
+                        evidence=_propagate_derived_evidence(active_cycle_evidences),
                     )
                 )
                 all_issues.append(
@@ -801,6 +869,8 @@ def calculate_batch_loading(
                 # Reset active cycle
                 active_cycle_start = None
                 active_cycle_last_ts = None
+                active_cycle_qualities = []
+                active_cycle_evidences = []
 
                 # If current record is valid and overloaded, start a fresh new cycle
                 if is_overloaded:
@@ -809,6 +879,8 @@ def calculate_batch_loading(
                     active_cycle_duration = 0.0
                     active_cycle_peak_ratio = l_ratio
                     active_cycle_peak_s_kva = s_kva
+                    active_cycle_qualities = [rec["quality"]]
+                    active_cycle_evidences = [rec["derived_evidence"]]
 
     # If cycle remains open at the end of the batch, close it at window boundary
     if active_cycle_start is not None and active_cycle_last_ts is not None:
@@ -828,6 +900,8 @@ def calculate_batch_loading(
                 peak_apparent_power_kva=active_cycle_peak_s_kva,
                 severity=severity,
                 continuity_break_detected=False,
+                quality=_worst_quality(active_cycle_qualities),
+                evidence=_propagate_derived_evidence(active_cycle_evidences),
             )
         )
 

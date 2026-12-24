@@ -29,8 +29,10 @@ import uuid
 
 from scientific.contracts.enums import (
     AgingStandardPreference,
+    EvidenceClassification,
     InsulationSystemType,
     LoadingState,
+    MeasurementQuality,
     OverloadSeverity,
     ThermalModelStandard,
 )
@@ -230,6 +232,7 @@ class ElectricalFeaturesResult:
     power_factor_measured: Optional[Measurement[float]] = None
     power_factor_calculated: Optional[Measurement[float]] = None
     calculation_provenance: Dict[str, Any] = field(default_factory=dict)
+    asset_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -243,6 +246,8 @@ class OverloadCycle:
     peak_apparent_power_kva: float
     severity: OverloadSeverity
     continuity_break_detected: bool = False
+    quality: Optional[MeasurementQuality] = None
+    evidence: Optional[EvidenceClassification] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -254,6 +259,8 @@ class OverloadCycle:
             "peak_apparent_power_kva": self.peak_apparent_power_kva,
             "severity": self.severity.value,
             "continuity_break_detected": self.continuity_break_detected,
+            "quality": self.quality.value if self.quality is not None else None,
+            "evidence": self.evidence.value if self.evidence is not None else None,
         }
 
 
@@ -511,6 +518,7 @@ class ScientificRunResult:
                     "power_factor_measured": serialize_measurement(self.electrical_features.power_factor_measured),
                     "power_factor_calculated": serialize_measurement(self.electrical_features.power_factor_calculated),
                     "calculation_provenance": _to_json_compatible(self.electrical_features.calculation_provenance),
+                    "asset_id": self.electrical_features.asset_id,
                 }
                 if self.electrical_features
                 else None

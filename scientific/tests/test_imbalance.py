@@ -24,6 +24,7 @@ from scientific.contracts.enums import (
     DeratingMethod,
     EvidenceClassification,
     InsulationClass,
+    IssueSeverity,
     MeasurementQuality,
     ParameterSourceClass,
     PhaseSequence,
@@ -700,6 +701,7 @@ class TestGroup7EnginePipelineIntegration(unittest.TestCase):
         """Engine automatically extracts magnitude-only three-phase quantities from ElectricalFeaturesResult."""
         features = ElectricalFeaturesResult(
             is_computed=True,
+            asset_id="TX-01",
             v_a_rms=make_meas(240.0, "V", ts=self.ts),
             v_b_rms=make_meas(220.0, "V", ts=self.ts),
             v_c_rms=make_meas(220.0, "V", ts=self.ts),
@@ -1331,6 +1333,142 @@ class TestStage2ImbalanceHardening(unittest.TestCase):
         self.assertEqual(res_bad.status, "UNKNOWN")
         self.assertIsNone(res_bad.derating_factor_pu)
         self.assertTrue(any(i.code == "ERR_CALIBRATION_EXPIRED" for i in issues_bad))
+
+
+class TestStage3532AssetIdentity(unittest.TestCase):
+    """Regression tests for Stage 3.5.3.2 (Finding B PhaseImbalanceEngine asset identity)."""
+
+    def setUp(self):
+        self.ts = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.spec_a = make_spec("TX-A")
+        self.spec_b = make_spec("TX-B")
+        self.engine = PhaseImbalanceEngine(asset_spec=self.spec_a)
+
+    def _v_tp(self, asset_id):
+        return ThreePhaseQuantity.from_measurements(
+            va=make_meas(230.0, "V", ts=self.ts),
+            vb=make_meas(228.0, "V", ts=self.ts),
+            vc=make_meas(232.0, "V", ts=self.ts),
+            asset_id=asset_id,
+            timestamp=self.ts,
+        )
+
+    def _i_tp(self, asset_id):
+        return ThreePhaseQuantity.from_measurements(
+            va=make_meas(100.0, "A", ts=self.ts),
+            vb=make_meas(105.0, "A", ts=self.ts),
+            vc=make_meas(95.0, "A", ts=self.ts),
+            asset_id=asset_id,
+            timestamp=self.ts,
+        )
+
+    def test_matching_asset_ids_succeed(self):
+        res, issues = self.engine.compute_imbalance(
+            PhaseImbalanceInput(
+                features=ElectricalFeaturesResult(is_computed=True, asset_id="TX-A"),
+                loading=TransformerLoadingResult(is_computed=True),
+                asset_spec=self.spec_a,
+                voltage_three_phase=self._v_tp("TX-A"),
+                current_three_phase=self._i_tp("TX-A"),
+            )
+        )
+        self.assertTrue(res.is_computed)
+        self.assertEqual(res.asset_id, "TX-A")
+        self.assertFalse(any(i.code == "ERR_ASSET_ID_MISMATCH" for i in issues))
+
+    def test_rejects_mismatched_voltage_current_and_empty_whitespace_ids(self):
+        cases = [
+            ("v_mismatch", self.spec_a, self._v_tp("TX-B"), self._i_tp("TX-A")),
+            ("i_mismatch", self.spec_a, self._v_tp("TX-A"), self._i_tp("TX-B")),
+            ("v_i_disagree", self.spec_a, self._v_tp("TX-B"), self._i_tp("TX-C")),
+            ("empty_v", self.spec_a, self._v_tp(""), self._i_tp("TX-A")),
+            ("ws_i", self.spec_a, self._v_tp("TX-A"), self._i_tp("   ")),
+            ("padded_v", self.spec_a, self._v_tp(" TX-A "), self._i_tp("TX-A")),
+        ]
+        for label, spec, v_tp, i_tp in cases:
+            res, issues = self.engine.compute_imbalance(
+                PhaseImbalanceInput(
+                    features=ElectricalFeaturesResult(is_computed=True),
+                    loading=TransformerLoadingResult(is_computed=True),
+                    asset_spec=spec,
+                    voltage_three_phase=v_tp,
+                    current_three_phase=i_tp,
+                )
+            )
+            self.assertFalse(res.is_computed, msg=label)
+            self.assertIsNone(res.asset_id, msg=label)
+            self.assertTrue(
+                any(i.code == "ERR_ASSET_ID_MISMATCH" and i.severity == IssueSeverity.CRITICAL for i in issues),
+                msg=label,
+            )
+
+    def test_rejects_missing_effective_spec_and_features_asset_id_mismatch(self):
+        no_spec_engine = PhaseImbalanceEngine(asset_spec=None)
+        res_none, iss_none = no_spec_engine.compute_imbalance(
+            PhaseImbalanceInput(
+                features=ElectricalFeaturesResult(is_computed=True),
+                loading=TransformerLoadingResult(is_computed=True),
+                asset_spec=None,
+                voltage_three_phase=self._v_tp("TX-A"),
+            )
+        )
+        self.assertFalse(res_none.is_computed)
+        self.assertIsNone(res_none.asset_id)
+        self.assertTrue(any(i.code == "ERR_ASSET_ID_MISMATCH" for i in iss_none))
+
+        # Features mismatch (both when deriving quantities and when explicitly populated)
+        feat_mismatch = ElectricalFeaturesResult(
+            is_computed=True,
+            asset_id="TX-B",
+            v_a_rms=make_meas(230.0, "V", ts=self.ts),
+            v_b_rms=make_meas(228.0, "V", ts=self.ts),
+            v_c_rms=make_meas(232.0, "V", ts=self.ts),
+        )
+        res_fm, iss_fm = self.engine.compute_imbalance(
+            PhaseImbalanceInput(
+                features=feat_mismatch,
+                loading=TransformerLoadingResult(is_computed=True),
+                asset_spec=self.spec_a,
+            )
+        )
+        self.assertFalse(res_fm.is_computed)
+        self.assertTrue(any(i.code == "ERR_ASSET_ID_MISMATCH" for i in iss_fm))
+
+        feat_missing_id = ElectricalFeaturesResult(
+            is_computed=True,
+            asset_id=None,
+            v_a_rms=make_meas(230.0, "V", ts=self.ts),
+            v_b_rms=make_meas(228.0, "V", ts=self.ts),
+            v_c_rms=make_meas(232.0, "V", ts=self.ts),
+        )
+        res_fnone, iss_fnone = self.engine.compute_imbalance(
+            PhaseImbalanceInput(
+                features=feat_missing_id,
+                loading=TransformerLoadingResult(is_computed=True),
+                asset_spec=self.spec_a,
+            )
+        )
+        self.assertFalse(res_fnone.is_computed)
+        self.assertTrue(any(i.code == "ERR_ASSET_ID_MISMATCH" for i in iss_fnone))
+
+    def test_compute_batch_imbalance_rejects_mixed_asset_batch(self):
+        inp_a = PhaseImbalanceInput(
+            features=ElectricalFeaturesResult(is_computed=True, asset_id="TX-A"),
+            loading=TransformerLoadingResult(is_computed=True),
+            asset_spec=self.spec_a,
+            voltage_three_phase=self._v_tp("TX-A"),
+        )
+        inp_b = PhaseImbalanceInput(
+            features=ElectricalFeaturesResult(is_computed=True, asset_id="TX-B"),
+            loading=TransformerLoadingResult(is_computed=True),
+            asset_spec=self.spec_b,
+            voltage_three_phase=self._v_tp("TX-B"),
+        )
+        res, issues = self.engine.compute_batch_imbalance([inp_a, inp_b])
+        self.assertEqual(res, [])
+        self.assertTrue(
+            any(i.code == "ERR_ASSET_ID_MISMATCH" and i.severity == IssueSeverity.CRITICAL for i in issues)
+        )
 
 
 if __name__ == "__main__":

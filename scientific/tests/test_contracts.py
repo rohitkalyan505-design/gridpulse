@@ -1090,6 +1090,54 @@ class TestStage352LosslessSerialization(unittest.TestCase):
         out["a"]["k"] = 2
         self.assertEqual(out["b"]["k"], 1)
 
+    def test_stage3532_serializes_features_asset_id_and_overload_cycle_lineage(self):
+        from scientific.contracts.enums import OverloadSeverity
+        from scientific.contracts.results import OverloadCycle
+
+        cycle_populated = OverloadCycle(
+            cycle_id="OLC-S3532-001",
+            start_time=self.t0,
+            end_time=self.t1,
+            duration_seconds=3600.0,
+            peak_loading_ratio_pu=1.25,
+            peak_apparent_power_kva=625.0,
+            severity=OverloadSeverity.CONTINUOUS_OVERLOAD,
+            continuity_break_detected=False,
+            quality=MeasurementQuality.SUSPECT,
+            evidence=EvidenceClassification.INFERRED,
+        )
+        cycle_legacy = OverloadCycle(
+            cycle_id="OLC-S3532-002",
+            start_time=self.t0,
+            end_time=self.t1,
+            duration_seconds=3600.0,
+            peak_loading_ratio_pu=1.1,
+            peak_apparent_power_kva=550.0,
+            severity=OverloadSeverity.CONTINUOUS_OVERLOAD,
+        )
+        run = self._make_run(
+            electrical_features=ElectricalFeaturesResult(is_computed=True, asset_id=self.asset_id),
+            transformer_loading=TransformerLoadingResult(
+                is_computed=True,
+                overload_cycles=[cycle_populated, cycle_legacy],
+            ),
+        )
+        d = run.to_dict()
+        json.dumps(d, allow_nan=False)
+
+        ef_fields = {f.name for f in fields(ElectricalFeaturesResult)}
+        self.assertEqual(set(d["electrical_features"].keys()), ef_fields)
+        self.assertEqual(d["electrical_features"]["asset_id"], self.asset_id)
+
+        oc_fields = {f.name for f in fields(OverloadCycle)}
+        c0, c1 = d["transformer_loading"]["overload_cycles"]
+        self.assertEqual(set(c0.keys()), oc_fields)
+        self.assertEqual(c0["quality"], "SUSPECT")
+        self.assertEqual(c0["evidence"], "INFERRED")
+        self.assertEqual(set(c1.keys()), oc_fields)
+        self.assertIsNone(c1["quality"])
+        self.assertIsNone(c1["evidence"])
+
 
 if __name__ == "__main__":
     unittest.main()

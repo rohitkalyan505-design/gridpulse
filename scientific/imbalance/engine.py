@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from scientific.contracts.asset import OperationalLimits, TransformerAssetSpec
 from scientific.contracts.enums import IssueSeverity
-from scientific.contracts.issues import ERR_MISSING_TIMESTAMP, ProcessingIssue
+from scientific.contracts.issues import ERR_ASSET_ID_MISMATCH, ERR_MISSING_TIMESTAMP, ProcessingIssue
 from scientific.contracts.measurement import Measurement
 from scientific.contracts.results import PhaseImbalanceResult
 from scientific.imbalance.calculations import (
@@ -26,6 +26,11 @@ from scientific.imbalance.contracts import (
 )
 
 STAGE_NAME: str = "phase_imbalance_analysis"
+
+
+def _is_valid_asset_id(asset_id: Any) -> bool:
+    """Returns True iff asset_id is a non-empty string with no leading/trailing whitespace."""
+    return isinstance(asset_id, str) and bool(asset_id) and asset_id == asset_id.strip()
 
 
 class PhaseImbalanceEngine:
@@ -57,33 +62,106 @@ class PhaseImbalanceEngine:
         eff_spec = input_data.asset_spec or self.asset_spec
         eff_limits = input_data.operational_limits or self.operational_limits or (eff_spec.operational_limits if eff_spec else None)
 
+        def _reject_identity(message: str) -> Tuple[PhaseImbalanceResult, List[ProcessingIssue]]:
+            issues.append(
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=message,
+                    field_name="asset_id",
+                    timestamp=None,
+                )
+            )
+            return (
+                PhaseImbalanceResult(
+                    is_computed=False,
+                    asset_id=None,
+                    issues=issues,
+                    calculation_provenance={
+                        "pipeline_stage": STAGE_NAME,
+                        "status": "REJECTED_ASSET_ID_MISMATCH",
+                    },
+                ),
+                issues,
+            )
+
+        # 0. Strict asset identity validation (Decision B)
+        if eff_spec is None or not _is_valid_asset_id(eff_spec.asset_id):
+            return _reject_identity(
+                "Effective TransformerAssetSpec with a valid, non-empty, trimmed asset_id is required."
+            )
+        expected_asset_id = eff_spec.asset_id
+
+        v_in = input_data.voltage_three_phase
+        i_in = input_data.current_three_phase
+        if v_in is not None and (not _is_valid_asset_id(v_in.asset_id) or v_in.asset_id != expected_asset_id):
+            return _reject_identity(
+                f"voltage_three_phase asset_id {v_in.asset_id!r} does not match "
+                f"effective asset_spec.asset_id {expected_asset_id!r}."
+            )
+        if i_in is not None and (not _is_valid_asset_id(i_in.asset_id) or i_in.asset_id != expected_asset_id):
+            return _reject_identity(
+                f"current_three_phase asset_id {i_in.asset_id!r} does not match "
+                f"effective asset_spec.asset_id {expected_asset_id!r}."
+            )
+        if v_in is not None and i_in is not None and v_in.asset_id != i_in.asset_id:
+            return _reject_identity(
+                f"voltage_three_phase asset_id {v_in.asset_id!r} disagrees with "
+                f"current_three_phase asset_id {i_in.asset_id!r}."
+            )
+
+        # Validate features.asset_id when deriving quantities from features (or if explicitly populated)
+        feat_for_derivation = input_data.features
+        derives_v_from_features = (
+            v_in is None
+            and feat_for_derivation is not None
+            and bool(feat_for_derivation.v_a_rms and feat_for_derivation.v_b_rms and feat_for_derivation.v_c_rms)
+        )
+        derives_i_from_features = (
+            i_in is None
+            and feat_for_derivation is not None
+            and bool(feat_for_derivation.i_a_rms and feat_for_derivation.i_b_rms and feat_for_derivation.i_c_rms)
+        )
+        if feat_for_derivation is not None and (
+            derives_v_from_features
+            or derives_i_from_features
+            or feat_for_derivation.asset_id is not None
+        ):
+            if (
+                not _is_valid_asset_id(feat_for_derivation.asset_id)
+                or feat_for_derivation.asset_id != expected_asset_id
+            ):
+                return _reject_identity(
+                    f"ElectricalFeaturesResult asset_id {feat_for_derivation.asset_id!r} does not match "
+                    f"effective asset_spec.asset_id {expected_asset_id!r}."
+                )
+
         # 1. Resolve ThreePhaseQuantity for Voltage
-        v_three_phase = input_data.voltage_three_phase
-        if v_three_phase is None and input_data.features is not None:
-            feat = input_data.features
+        v_three_phase = v_in
+        if v_three_phase is None and feat_for_derivation is not None:
+            feat = feat_for_derivation
             if feat.v_a_rms and feat.v_b_rms and feat.v_c_rms:
                 ts = feat.v_a_rms.timestamp
-                asset_id = eff_spec.asset_id if eff_spec else ""
                 v_three_phase = ThreePhaseQuantity.from_measurements(
                     va=feat.v_a_rms,
                     vb=feat.v_b_rms,
                     vc=feat.v_c_rms,
-                    asset_id=asset_id,
+                    asset_id=expected_asset_id,
                     timestamp=ts,
                 )
 
         # 2. Resolve ThreePhaseQuantity for Current
-        i_three_phase = input_data.current_three_phase
-        if i_three_phase is None and input_data.features is not None:
-            feat = input_data.features
+        i_three_phase = i_in
+        if i_three_phase is None and feat_for_derivation is not None:
+            feat = feat_for_derivation
             if feat.i_a_rms and feat.i_b_rms and feat.i_c_rms:
                 ts = feat.i_a_rms.timestamp
-                asset_id = eff_spec.asset_id if eff_spec else ""
                 i_three_phase = ThreePhaseQuantity.from_measurements(
                     va=feat.i_a_rms,
                     vb=feat.i_b_rms,
                     vc=feat.i_c_rms,
-                    asset_id=asset_id,
+                    asset_id=expected_asset_id,
                     timestamp=ts,
                 )
 
@@ -119,7 +197,7 @@ class PhaseImbalanceEngine:
                 issues,
             )
 
-        asset_id = eff_spec.asset_id if eff_spec else ""
+        asset_id = expected_asset_id
 
         # 3. Voltage Magnitude Imbalance
         v_mag_imbalance: Optional[PhaseMagnitudeImbalance] = None
@@ -244,9 +322,50 @@ class PhaseImbalanceEngine:
     ) -> Tuple[List[PhaseImbalanceResult], List[ProcessingIssue]]:
         """
         Computes phase imbalance and symmetrical components for a time-series batch of inputs.
+        Rejects mixed-asset or unidentified batches deterministically (Decision B).
         """
         all_results: List[PhaseImbalanceResult] = []
         all_issues: List[ProcessingIssue] = []
+
+        if not batch_inputs:
+            return [], []
+
+        batch_asset_ids: List[str] = []
+        for idx, inp in enumerate(batch_inputs):
+            eff_spec = inp.asset_spec or self.asset_spec
+            if eff_spec is None or not _is_valid_asset_id(eff_spec.asset_id):
+                all_issues.append(
+                    ProcessingIssue(
+                        stage=STAGE_NAME,
+                        severity=IssueSeverity.CRITICAL,
+                        code=ERR_ASSET_ID_MISMATCH,
+                        message=f"Batch input at index {idx} lacks a valid effective TransformerAssetSpec asset_id.",
+                        field_name="asset_id",
+                        timestamp=None,
+                    )
+                )
+            else:
+                batch_asset_ids.append(eff_spec.asset_id)
+
+        if all_issues:
+            return [], all_issues
+
+        distinct_ids = set(batch_asset_ids)
+        if len(distinct_ids) > 1:
+            all_issues.append(
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=(
+                        f"Mixed-asset batch rejected: found distinct asset_ids {sorted(distinct_ids)}. "
+                        f"Transformers must never be silently combined."
+                    ),
+                    field_name="asset_id",
+                    timestamp=None,
+                )
+            )
+            return [], all_issues
 
         for inp in batch_inputs:
             res, rec_issues = self.compute_imbalance(inp)

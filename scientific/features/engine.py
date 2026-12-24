@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from scientific.contracts.asset import TransformerAssetSpec
 from scientific.contracts.enums import EvidenceClassification, IssueSeverity, MeasurementQuality
-from scientific.contracts.issues import ProcessingIssue
+from scientific.contracts.issues import ERR_ASSET_ID_MISMATCH, ProcessingIssue
 from scientific.contracts.measurement import CANONICAL_UNITS, Measurement
 from scientific.contracts.results import ElectricalFeaturesResult, TransformerLoadingResult
 from scientific.features.calculations import (
@@ -314,6 +314,7 @@ class ElectricalCalculationEngine:
             power_factor_measured=measured_pf,
             power_factor_calculated=calculated_pf,
             calculation_provenance=provenance_dict,
+            asset_id=eff_asset_id,
         )
 
         return features, issues
@@ -324,9 +325,50 @@ class ElectricalCalculationEngine:
     ) -> Tuple[List[ElectricalFeaturesResult], List[ProcessingIssue]]:
         """
         Executes deterministic electrical engineering calculations for all records in a batch.
+        Rejects batches whose records do not share the exact batch asset_id.
         """
         all_features: List[ElectricalFeaturesResult] = []
         all_issues: List[ProcessingIssue] = []
+
+        if (
+            not isinstance(batch.asset_id, str)
+            or not batch.asset_id
+            or batch.asset_id != batch.asset_id.strip()
+        ):
+            all_issues.append(
+                ProcessingIssue(
+                    stage="features",
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=f"ValidatedTelemetryBatch has invalid asset_id {batch.asset_id!r}.",
+                    field_name="asset_id",
+                    timestamp=None,
+                )
+            )
+            return [], all_issues
+
+        for idx, rec in enumerate(batch.records):
+            if (
+                not isinstance(rec.asset_id, str)
+                or not rec.asset_id
+                or rec.asset_id != rec.asset_id.strip()
+                or rec.asset_id != batch.asset_id
+            ):
+                all_issues.append(
+                    ProcessingIssue(
+                        stage="features",
+                        severity=IssueSeverity.CRITICAL,
+                        code=ERR_ASSET_ID_MISMATCH,
+                        message=(
+                            f"Record at index {idx} has asset_id {rec.asset_id!r}, "
+                            f"which does not match batch asset_id {batch.asset_id!r}."
+                        ),
+                        field_name="asset_id",
+                        timestamp=rec.timestamp,
+                    )
+                )
+        if all_issues:
+            return [], all_issues
 
         for rec in batch.records:
             feat, rec_issues = self.compute_record_features(rec, batch.asset_id)

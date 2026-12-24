@@ -41,6 +41,7 @@ J. Provenance:
 
 from datetime import datetime, timedelta, timezone
 import math
+from typing import Optional
 import unittest
 
 from scientific.contracts.asset import (
@@ -121,11 +122,13 @@ def make_apparent_power_measurement(
 
 def make_features_result(
     apparent_power: Measurement[float],
+    asset_id: Optional[str] = "TX-TEST-001",
 ) -> ElectricalFeaturesResult:
     """Helper to wrap an apparent power measurement into an ElectricalFeaturesResult."""
     return ElectricalFeaturesResult(
         is_computed=True,
         apparent_power_kva=apparent_power,
+        asset_id=asset_id,
     )
 
 
@@ -680,7 +683,9 @@ class TestStage2LoadingPropagation(unittest.TestCase):
         self.assertEqual(res.peak_loading_ratio_pu.quality, MeasurementQuality.GOOD)
 
     def test_s05_batch_preserves_missing_and_calibration_expired_issues(self):
-        f_missing = ElectricalFeaturesResult(is_computed=True, apparent_power_kva=None)
+        f_missing = ElectricalFeaturesResult(
+            is_computed=True, apparent_power_kva=None, asset_id=self.asset.asset_id
+        )
         f_cal = make_features_result(
             make_apparent_power_measurement(250.0, quality=MeasurementQuality.CALIBRATION_EXPIRED, timestamp=self.t1)
         )
@@ -701,6 +706,167 @@ class TestStage2LoadingPropagation(unittest.TestCase):
         res, _ = calculate_batch_loading([f_mod, f_inf], self.asset)
         self.assertEqual(res.loading_ratio_pu.evidence, EvidenceClassification.INFERRED)
         self.assertEqual(res.time_weighted_average_loading_pu.evidence, EvidenceClassification.MODELED)
+
+
+class TestStage3532ContractCompleteness(unittest.TestCase):
+    """Regression tests for Stage 3.5.3.2 (Finding A OverloadCycle lineage, Finding C asset identity)."""
+
+    def setUp(self):
+        self.asset = create_test_asset(asset_id="TX-A", rated_power_kva=100.0)
+        self.t0 = datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(seconds=300)
+        self.t2 = self.t1 + timedelta(seconds=300)
+        self.t3 = self.t2 + timedelta(seconds=300)
+
+    def _feat(self, s_kva, ts, *, asset_id="TX-A", q=MeasurementQuality.GOOD, ev=EvidenceClassification.MEASURED):
+        return make_features_result(
+            make_apparent_power_measurement(s_kva, quality=q, evidence=ev, timestamp=ts),
+            asset_id=asset_id,
+        )
+
+    # --- Finding A: OverloadCycle quality/evidence lineage ---
+
+    def test_overload_cycle_good_calculated_lineage(self):
+        res, _ = calculate_batch_loading(
+            [self._feat(120.0, self.t0), self._feat(80.0, self.t1)],
+            self.asset,
+        )
+        self.assertEqual(len(res.overload_cycles), 1)
+        c = res.overload_cycles[0]
+        self.assertEqual(c.quality, MeasurementQuality.GOOD)
+        self.assertEqual(c.evidence, EvidenceClassification.CALCULATED)
+        d = c.to_dict()
+        self.assertEqual(d["quality"], "GOOD")
+        self.assertEqual(d["evidence"], "CALCULATED")
+
+    def test_overload_cycle_suspect_inferred_and_excludes_normal_terminating_record(self):
+        # Overload at t0 (GOOD/MEASURED) -> t1 (SUSPECT/MODELED) -> normal drop at t2 (GOOD/MEASURED)
+        res, _ = calculate_batch_loading(
+            [
+                self._feat(120.0, self.t0, q=MeasurementQuality.GOOD, ev=EvidenceClassification.MEASURED),
+                self._feat(130.0, self.t1, q=MeasurementQuality.SUSPECT, ev=EvidenceClassification.MODELED),
+                self._feat(70.0, self.t2, q=MeasurementQuality.GOOD, ev=EvidenceClassification.MEASURED),
+            ],
+            self.asset,
+        )
+        c = res.overload_cycles[0]
+        self.assertEqual(c.quality, MeasurementQuality.SUSPECT)
+        self.assertEqual(c.evidence, EvidenceClassification.MODELED)
+
+        # Overload at t0 (GOOD/MEASURED) -> normal terminating record at t1 (SUSPECT/INFERRED)
+        # Decision A: terminating normal record MUST NOT contaminate cycle lineage!
+        res_term, _ = calculate_batch_loading(
+            [
+                self._feat(120.0, self.t0, q=MeasurementQuality.GOOD, ev=EvidenceClassification.MEASURED),
+                self._feat(70.0, self.t1, q=MeasurementQuality.SUSPECT, ev=EvidenceClassification.INFERRED),
+            ],
+            self.asset,
+        )
+        c_term = res_term.overload_cycles[0]
+        self.assertEqual(c_term.quality, MeasurementQuality.GOOD)
+        self.assertEqual(c_term.evidence, EvidenceClassification.CALCULATED)
+
+    def test_overload_cycle_inferred_continuity_break_and_end_of_batch_closures(self):
+        # Continuity-break closure (gap > max_gap=600s) + fresh end-of-batch open cycle
+        t_gap = self.t1 + timedelta(seconds=1200)
+        res, _ = calculate_batch_loading(
+            [
+                self._feat(120.0, self.t0, q=MeasurementQuality.SUSPECT, ev=EvidenceClassification.INFERRED),
+                self._feat(125.0, self.t1, q=MeasurementQuality.GOOD, ev=EvidenceClassification.MODELED),
+                self._feat(115.0, t_gap, q=MeasurementQuality.GOOD, ev=EvidenceClassification.MODELED),
+            ],
+            self.asset,
+            nominal_interval_seconds=300.0,
+        )
+        self.assertEqual(len(res.overload_cycles), 2)
+        c_break, c_open = res.overload_cycles
+        self.assertTrue(c_break.continuity_break_detected)
+        self.assertEqual(c_break.quality, MeasurementQuality.SUSPECT)
+        self.assertEqual(c_break.evidence, EvidenceClassification.INFERRED)
+        self.assertFalse(c_open.continuity_break_detected)
+        self.assertEqual(c_open.quality, MeasurementQuality.GOOD)
+        self.assertEqual(c_open.evidence, EvidenceClassification.MODELED)
+
+    def test_overload_cycle_legacy_constructor_preserves_none_and_strict_json(self):
+        import json
+        legacy = OverloadCycle(
+            cycle_id="OLC-LEG",
+            start_time=self.t0,
+            end_time=self.t1,
+            duration_seconds=300.0,
+            peak_loading_ratio_pu=1.2,
+            peak_apparent_power_kva=120.0,
+            severity=OverloadSeverity.CONTINUOUS_OVERLOAD,
+        )
+        self.assertIsNone(legacy.quality)
+        self.assertIsNone(legacy.evidence)
+        d = legacy.to_dict()
+        self.assertIsNone(d["quality"])
+        self.assertIsNone(d["evidence"])
+        json.dumps(d, allow_nan=False)
+
+    # --- Finding C: ElectricalFeaturesResult & batch loading asset identity ---
+
+    def test_batch_loading_rejects_mixed_missing_and_invalid_asset_ids(self):
+        from scientific.contracts.issues import ERR_ASSET_ID_MISMATCH
+        bad_batches = [
+            ("mixed", [self._feat(80.0, self.t0, asset_id="TX-A"), self._feat(90.0, self.t1, asset_id="TX-B")]),
+            ("missing_none", [self._feat(80.0, self.t0, asset_id=None)]),
+            ("empty", [self._feat(80.0, self.t0, asset_id="")]),
+            ("whitespace", [self._feat(80.0, self.t0, asset_id="   ")]),
+            ("padded", [self._feat(80.0, self.t0, asset_id=" TX-A ")]),
+        ]
+        for label, batch in bad_batches:
+            res, issues = calculate_batch_loading(batch, self.asset)
+            self.assertFalse(res.is_computed, msg=f"{label} must reject")
+            self.assertEqual(res.overload_cycles, [], msg=f"{label} must not emit cycles")
+            self.assertTrue(
+                any(i.code == ERR_ASSET_ID_MISMATCH and i.severity == IssueSeverity.CRITICAL for i in issues),
+                msg=f"{label} expected CRITICAL ERR_ASSET_ID_MISMATCH",
+            )
+
+    def test_feature_engine_propagates_asset_id_and_rejects_mismatched_batch_records(self):
+        from scientific.contracts.issues import ERR_ASSET_ID_MISMATCH
+        from scientific.contracts.results import ValidationSummary
+        from scientific.validation.contracts import ValidatedTelemetryBatch, ValidatedTelemetryRecord
+
+        def make_rec(aid, ts):
+            m_v = Measurement(230.0, "V", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            m_i = Measurement(100.0, "A", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            m_f = Measurement(50.0, "Hz", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            return ValidatedTelemetryRecord(
+                asset_id=aid, timestamp=ts,
+                voltage_a=m_v, voltage_b=m_v, voltage_c=m_v,
+                current_a=m_i, current_b=m_i, current_c=m_i,
+                frequency=m_f,
+                active_power_kw=Measurement(80.0, "kW", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts),
+                reactive_power_kvar=Measurement(60.0, "kVAR", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts),
+            )
+
+        eng = ElectricalCalculationEngine(asset_spec=self.asset)
+        feat, _ = eng.compute_record_features(make_rec("TX-A", self.t0))
+        self.assertEqual(feat.asset_id, "TX-A")
+
+        good_batch = ValidatedTelemetryBatch(
+            asset_id="TX-A", nominal_interval_seconds=300,
+            records=[make_rec("TX-A", self.t0), make_rec("TX-A", self.t1)],
+            validation_summary=ValidationSummary(2, 2, 0, 0, 0, 0),
+        )
+        feats_ok, _ = eng.compute_batch_features(good_batch)
+        self.assertEqual([f.asset_id for f in feats_ok], ["TX-A", "TX-A"])
+        load_ok, _ = eng.compute_batch_loading(feats_ok)
+        self.assertTrue(load_ok.is_computed)
+
+        mixed_batch = ValidatedTelemetryBatch(
+            asset_id="TX-A", nominal_interval_seconds=300,
+            records=[make_rec("TX-A", self.t0), make_rec("TX-B", self.t1)],
+            validation_summary=ValidationSummary(2, 2, 0, 0, 0, 0),
+        )
+        feats_bad, iss_bad = eng.compute_batch_features(mixed_batch)
+        self.assertEqual(feats_bad, [])
+        self.assertTrue(
+            any(i.code == ERR_ASSET_ID_MISMATCH and i.severity == IssueSeverity.CRITICAL for i in iss_bad)
+        )
 
 
 if __name__ == "__main__":
