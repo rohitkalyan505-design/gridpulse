@@ -50,6 +50,7 @@ from scientific.contracts.results import (
     TransformerLoadingResult,
 )
 from scientific.imbalance.calculations import (
+    RECONSTRUCTION_REL_TOLERANCE,
     RECONSTRUCTION_TOLERANCE,
     calculate_phase_magnitude_imbalance,
     calculate_symmetrical_components,
@@ -1087,7 +1088,7 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
 
     # --- F-05: Reconstruction tolerance enforcement ---
     def test_f05_valid_reconstruction_passes_tolerance(self) -> None:
-        """Standard valid symmetrical transformation exhibits reconstruction error well below RECONSTRUCTION_TOLERANCE."""
+        """Standard valid symmetrical transformation exhibits residual well below scale-aware effective tolerance."""
         tp = ThreePhaseQuantity.from_phasors(
             mag_a=make_meas(230.0, "V", ts=self.ts),
             ang_a=make_meas(0.0, "degrees", ts=self.ts),
@@ -1100,10 +1101,11 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
         )
         res, issues = calculate_symmetrical_components(tp, "VOLTAGE")
         self.assertIsNotNone(res)
-        self.assertLess(res.reconstruction_max_error, RECONSTRUCTION_TOLERANCE)
+        effective_tol = RECONSTRUCTION_TOLERANCE + RECONSTRUCTION_REL_TOLERANCE * 235.0
+        self.assertLess(res.reconstruction_max_error, effective_tol)
 
     def test_f05_invalid_reconstruction_residual_quarantined(self) -> None:
-        """When reconstruction residual exceeds RECONSTRUCTION_TOLERANCE, return None and emit ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED."""
+        """When reconstruction residual exceeds effective tolerance, return None and emit ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED."""
         tp = ThreePhaseQuantity.from_phasors(
             mag_a=make_meas(230.0, "V", ts=self.ts),
             ang_a=make_meas(0.0, "degrees", ts=self.ts),
@@ -1114,12 +1116,113 @@ class TestGroup8AuditFindingsRegression(unittest.TestCase):
             asset_id="TX-01",
             timestamp=self.ts,
         )
-        # Mock RECONSTRUCTION_TOLERANCE to 1e-25 so standard machine precision residual triggers quarantine
-        with patch("scientific.imbalance.calculations.RECONSTRUCTION_TOLERANCE", 1e-25):
+        # Mock both absolute and relative tolerance components to 1e-25 so machine-precision residual triggers quarantine
+        with (
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_TOLERANCE", 1e-25),
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_REL_TOLERANCE", 1e-25),
+        ):
             res, issues = calculate_symmetrical_components(tp, "VOLTAGE")
             self.assertIsNone(res)
             issue_codes = [i.code for i in issues]
             self.assertIn(ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED, issue_codes)
+
+    def test_s17_scale_aware_reconstruction_tolerance_scales_and_boundaries(self) -> None:
+        """Valid float64 Fortescue reconstruction passes across zero, tiny, distribution, and large scales."""
+        self.assertEqual(RECONSTRUCTION_TOLERANCE, 1e-15)
+        self.assertEqual(RECONSTRUCTION_REL_TOLERANCE, 1e-12)
+
+        for mag in (0.0, 1e-12, 1e-9, 1.0, 230.0, 11e3, 33e3, 5e6, 1e9, 1e12):
+            tp = ThreePhaseQuantity.from_phasors(
+                mag_a=make_meas(mag, "V", ts=self.ts),
+                ang_a=make_meas(0.0, "degrees", ts=self.ts),
+                mag_b=make_meas(mag * 0.96, "V", ts=self.ts),
+                ang_b=make_meas(-125.0, "degrees", ts=self.ts),
+                mag_c=make_meas(mag * 1.02, "V", ts=self.ts),
+                ang_c=make_meas(118.0, "degrees", ts=self.ts),
+                asset_id="TX-01",
+                timestamp=self.ts,
+            )
+            res, issues = calculate_symmetrical_components(tp, "VOLTAGE")
+            self.assertIsNotNone(res, msg=f"False rejection at mag={mag}")
+            self.assertFalse(
+                any(i.code == ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED for i in issues),
+                msg=f"Unexpected tolerance failure at mag={mag}",
+            )
+            max_mag = mag * 1.02
+            effective_tol = RECONSTRUCTION_TOLERANCE + RECONSTRUCTION_REL_TOLERANCE * max_mag
+            self.assertLessEqual(res.reconstruction_max_error, effective_tol)
+
+        # Boundary checks immediately below, exactly at, and immediately above effective tolerance
+        tp_ref = ThreePhaseQuantity.from_phasors(
+            mag_a=make_meas(1e6, "V", ts=self.ts),
+            ang_a=make_meas(0.0, "degrees", ts=self.ts),
+            mag_b=make_meas(9.6e5, "V", ts=self.ts),
+            ang_b=make_meas(-125.0, "degrees", ts=self.ts),
+            mag_c=make_meas(1.02e6, "V", ts=self.ts),
+            ang_c=make_meas(118.0, "degrees", ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        baseline_res, _ = calculate_symmetrical_components(tp_ref, "VOLTAGE")
+        self.assertIsNotNone(baseline_res)
+        exact_err = baseline_res.reconstruction_max_error
+        self.assertGreater(exact_err, 0.0)
+
+        # Exactly at tolerance -> PASS
+        with (
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_TOLERANCE", exact_err),
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_REL_TOLERANCE", 0.0),
+        ):
+            res_eq, iss_eq = calculate_symmetrical_components(tp_ref, "VOLTAGE")
+            self.assertIsNotNone(res_eq)
+            self.assertFalse(any(i.code == ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED for i in iss_eq))
+
+        # Immediately above residual (residual < tol) -> PASS
+        with (
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_TOLERANCE", exact_err * (1.0 + 1e-6)),
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_REL_TOLERANCE", 0.0),
+        ):
+            res_ok, _ = calculate_symmetrical_components(tp_ref, "VOLTAGE")
+            self.assertIsNotNone(res_ok)
+
+        # Immediately below residual (residual > tol) -> FAIL
+        with (
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_TOLERANCE", exact_err * (1.0 - 1e-6)),
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_REL_TOLERANCE", 0.0),
+        ):
+            res_fail, iss_fail = calculate_symmetrical_components(tp_ref, "VOLTAGE")
+            self.assertIsNone(res_fail)
+            self.assertTrue(any(i.code == ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED for i in iss_fail))
+
+        # Tiny-scale corruption check: 1e-12 magnitude with a corrupted tolerance just below residual fails
+        tp_tiny = ThreePhaseQuantity.from_phasors(
+            mag_a=make_meas(1e-12, "V", ts=self.ts),
+            ang_a=make_meas(0.0, "degrees", ts=self.ts),
+            mag_b=make_meas(1e-12, "V", ts=self.ts),
+            ang_b=make_meas(-120.0, "degrees", ts=self.ts),
+            mag_c=make_meas(1e-12, "V", ts=self.ts),
+            ang_c=make_meas(120.0, "degrees", ts=self.ts),
+            asset_id="TX-01",
+            timestamp=self.ts,
+        )
+        res_tiny, _ = calculate_symmetrical_components(tp_tiny, "VOLTAGE")
+        self.assertIsNotNone(res_tiny)
+        self.assertLess(res_tiny.reconstruction_max_error, 1e-15)
+        with (
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_TOLERANCE", 0.0),
+            patch("scientific.imbalance.calculations.RECONSTRUCTION_REL_TOLERANCE", 0.0),
+        ):
+            # Force residual check to reject nonzero floating-point noise when tol == 0
+            if res_tiny.reconstruction_max_error > 0.0:
+                res_tiny_fail, iss_tiny_fail = calculate_symmetrical_components(tp_tiny, "VOLTAGE")
+                self.assertIsNone(res_tiny_fail)
+                self.assertTrue(any(i.code == ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED for i in iss_tiny_fail))
+
+        # Non-finite tolerance -> FAIL closed
+        with patch("scientific.imbalance.calculations.RECONSTRUCTION_REL_TOLERANCE", float("nan")):
+            res_nan, iss_nan = calculate_symmetrical_components(tp_ref, "VOLTAGE")
+            self.assertIsNone(res_nan)
+            self.assertTrue(any(i.code == ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED for i in iss_nan))
 
     # --- F-06: Elimination of wall-clock datetime.now fallbacks ---
     def test_f06_missing_engine_timestamp_rejected_without_wall_clock(self) -> None:

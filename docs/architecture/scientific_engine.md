@@ -1,8 +1,8 @@
 # GridPulse Scientific Engine Architecture & Contracts
 
-## Status: Phase 2 — Step 1 Architecture Foundation
+## Status: Phase 2 — Steps 1–6 Implemented (Steps 7–8 Contracts Only)
 
-This document defines the architectural specifications, shared contracts, and operational invariants for the GridPulse Python Scientific Engine.
+This document defines the architectural specifications, shared contracts, and operational invariants for the GridPulse Python Scientific Engine. Steps 1–6 (contracts, ingestion, validation, electrical calculations, loading analytics, thermal modeling, and phase imbalance) are implemented and hardened; Steps 7–8 (`anomaly/` and `decisions/`) contain contract definitions only.
 
 ---
 
@@ -53,7 +53,7 @@ The GridPulse Scientific Engine is an isolated, deterministic numerical computin
 
 1. **Zero External I/O**: The scientific engine performs no network calls, HTTP requests, database transactions, or cloud blob interactions.
 2. **Zero LLM Dependency**: The engine does not call Groq, Gemini, or any LLM. All engineering derivations are deterministic mathematical and physical formulations.
-3. **No Algorithmic Premature Execution in Step 1**: Step 1 establishes purely the data models, contracts, boundary interfaces, and architectural specifications required for Step 2 and beyond.
+3. **Module Boundaries**: Deterministic domain engines live in `ingestion/`, `validation/`, `features/`, `thermal/`, and `imbalance/`. Statistical anomaly detection (`anomaly/`) and decision intelligence (`decisions/`) remain deferred beyond Step 6 (contracts only).
 
 ---
 
@@ -143,21 +143,27 @@ Every telemetry packet and scientific execution must bind to a unique, immutable
 
 ## 7. Measurement Units & Unit Metadata
 
-`UnitMetadata` defines baseline dimensional metadata and establishes canonical units:
+`CANONICAL_UNITS` (`scientific/contracts/measurement.py`) defines dimensional metadata, canonical units, and recognized engineering aliases. `UNIT_NORMALIZATION_TO_CANONICAL` (`scientific/validation/rules.py`) defines exact case-sensitive SI conversion factors for validation and power calculations (so milli-prefix `m` and mega-prefix `M` are never conflated):
 
-| Dimension             | Canonical Unit | Alternate Supported Units |
-| :-------------------- | :------------- | :------------------------ |
-| Voltage               | `V`            | `kV`                      |
-| Current               | `A`            | `mA`                      |
-| Active Power          | `kW`           | `W`, `MW`                 |
-| Reactive Power        | `kVAR`         | `VAR`, `MVAR`             |
-| Apparent Power        | `kVA`          | `VA`, `MVA`               |
-| Frequency             | `Hz`           | —                         |
-| Temperature           | `degC`         | —                         |
-| Dimensionless / Ratio | `ratio`        | `pu`, `percent`           |
-| Time                  | `seconds`      | `hours`                   |
+| Dimension              | Canonical Unit | Registered Aliases / Alternate Units |
+| :--------------------- | :------------- | :----------------------------------- |
+| Voltage                | `V`            | `kV`                                 |
+| Current                | `A`            | `mA`, `kA`                           |
+| Active Power           | `kW`           | `W`, `MW`                            |
+| Reactive Power         | `kVAR`         | `VAR`, `MVAR`                        |
+| Apparent Power         | `kVA`          | `VA`, `MVA`                          |
+| Frequency              | `Hz`           | —                                    |
+| Temperature (absolute) | `degC`         | `C`, `°C`                            |
+| Temperature Difference | `K`            | — (distinct from absolute `degC`)    |
+| Dimensionless          | `ratio`, `pu`, `percent` | `%` (alias of `percent`)  |
+| Time                   | `hours`, `seconds` | `h` (alias of `hours`)          |
+| Angle                  | `degrees`      | `deg`, `degree`, `°`                 |
 
-_Note_: UnitMetadata establishes dimensions and canonical units; full automated conversion engines are deferred to later steps.
+_Notes_:
+- Empty or whitespace-only unit strings are rejected at the `Measurement` contract boundary and during ingestion/loading normalization; units are never guessed from magnitude.
+- `hours` and `seconds` are both self-canonical in `CANONICAL_UNITS`, with `h` mapped to `hours`.
+- In validation (`UNIT_NORMALIZATION_TO_CANONICAL`), `POWER_FACTOR` inputs in `pu`, `percent`, and `%` normalize to `ratio`.
+- Thermal outputs standardize to `degC` (absolute temperatures), `K` (temperature rises/gradients), `hours` (durations/equivalent aging), `percent` (loss-of-life percentage), and `ratio` (dimensionless aging factors `F_AA` and `V`).
 
 ---
 

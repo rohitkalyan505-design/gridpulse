@@ -828,10 +828,15 @@ class TestStage33FeatureHardening(unittest.TestCase):
     # --- Audit L-01: Apparent power unit validation ---
     def test_l01_invalid_apparent_power_units_rejected_valid_accepted(self):
         for bad_unit in ("psi", "kW", "kVAR", "V", "A", ""):
+            s_meas = self._m(100.0, "kVA" if bad_unit == "" else bad_unit)
+            if bad_unit == "":
+                # Bypass Measurement.__post_init__ (which now rejects empty units under S-15)
+                # to verify defense-in-depth inside ElectricalCalculationEngine.
+                object.__setattr__(s_meas, "unit", "")
             rec = self._record(
                 p=self._m(30.0, "kW"),
                 q=None,
-                s=self._m(100.0, bad_unit),
+                s=s_meas,
             )
             feat, issues = self.engine.compute_record_features(rec)
             self.assertIsNone(feat.apparent_power_kva, msg=f"bad_unit={bad_unit!r}")
@@ -989,6 +994,129 @@ class TestStage33FeatureHardening(unittest.TestCase):
             )
             self.assertIsNone(r_i, msg=f"Iavg bad_val={bad_val!r}")
             self.assertEqual(iss_i[0].code, "ERR_NON_FINITE_INPUT")
+
+    def test_s15_power_unit_consolidation_and_si_case_safety(self):
+        from scientific.features.calculations import POWER_SCALE_TO_CANONICAL
+        from scientific.validation.rules import MeasurementType, UNIT_NORMALIZATION_TO_CANONICAL
+
+        expected_keys = set()
+        for mtype in (
+            MeasurementType.ACTIVE_POWER,
+            MeasurementType.REACTIVE_POWER,
+            MeasurementType.APPARENT_POWER,
+        ):
+            for sym, (scale, _) in UNIT_NORMALIZATION_TO_CANONICAL[mtype].items():
+                expected_keys.add(sym)
+                self.assertEqual(POWER_SCALE_TO_CANONICAL[sym], scale)
+        self.assertEqual(set(POWER_SCALE_TO_CANONICAL.keys()), expected_keys)
+
+        # Valid exact SI symbols normalize accurately
+        self.assertAlmostEqual(normalize_power_to_canonical_kva(500.0, "W"), 0.5)
+        self.assertAlmostEqual(normalize_power_to_canonical_kva(2.0, "MW"), 2000.0)
+        self.assertAlmostEqual(normalize_power_to_canonical_kva(3.0, "MVAR"), 3000.0)
+        self.assertAlmostEqual(normalize_power_to_canonical_kva(250.0, "VA"), 0.25)
+        self.assertAlmostEqual(normalize_power_to_canonical_kva(1.5, "MVA"), 1500.0)
+
+        # Lowercase milli prefixes and wrong-case/invalid spellings must NOT match mega/kilo units
+        for bad_unit in ("mW", "mVA", "mVAR", "kw", "kva", "mva", "KW", "kWatts", "", "   "):
+            self.assertIsNone(normalize_power_to_canonical_kva(1.0, bad_unit), msg=f"unit={bad_unit!r}")
+
+    def test_s15_engine_exact_si_case_validation(self):
+        from scientific.features.engine import _APPARENT_POWER_UNITS, _is_valid_unit_for_dimension
+
+        self.assertEqual(_APPARENT_POWER_UNITS, frozenset({"VA", "kVA", "MVA"}))
+
+        # Exact SI case pairs: (invalid_unit, valid_unit, dimension)
+        pairs = [
+            ("mW", "MW", "active_power"),
+            ("mVA", "MVA", "apparent_power"),
+            ("mVAR", "MVAR", "reactive_power"),
+            ("MA", "mA", "current"),
+            ("KW", "kW", "active_power"),
+            ("KVA", "kVA", "apparent_power"),
+            ("kva", "kVA", "apparent_power"),
+            ("va", "VA", "apparent_power"),
+            ("c", "C", "temperature"),
+            ("c", "degC", "temperature"),
+            ("k", "K", "temperature_difference"),
+        ]
+        for bad_u, good_u, dim in pairs:
+            self.assertFalse(
+                _is_valid_unit_for_dimension(bad_u, dim),
+                msg=f"Expected {bad_u!r} rejected for dimension {dim!r}",
+            )
+            self.assertTrue(
+                _is_valid_unit_for_dimension(good_u, dim),
+                msg=f"Expected {good_u!r} accepted for dimension {dim!r}",
+            )
+        # Whitespace trimming preserves exact canonical match without lowercasing
+        self.assertTrue(_is_valid_unit_for_dimension("  kVA  ", "apparent_power"))
+        self.assertFalse(_is_valid_unit_for_dimension("  mVA  ", "apparent_power"))
+
+    def test_s15_invalid_case_measured_s_falls_back_to_calculated_s_and_pf(self):
+        for bad_s_unit in ("mVA", "KVA", "kva", "va"):
+            bad_measured_s = self._m(1.0, bad_s_unit)
+            rec = self._record(
+                p=self._m(3.0, "kW"),
+                q=self._m(4.0, "kVAR"),
+                s=bad_measured_s,
+            )
+            feat, issues = self.engine.compute_record_features(rec)
+
+            # Invalid measured S is preserved for diagnostics, never discarded
+            self.assertIsNotNone(feat.apparent_power_measured_kva, msg=f"unit={bad_s_unit!r}")
+            self.assertEqual(feat.apparent_power_measured_kva.unit, bad_s_unit)
+            self.assertEqual(feat.apparent_power_measured_kva.value, 1.0)
+
+            # Valid calculated S (5.0 kVA) is selected as primary
+            self.assertIsNotNone(feat.apparent_power_calculated_kva, msg=f"unit={bad_s_unit!r}")
+            self.assertAlmostEqual(feat.apparent_power_calculated_kva.value, 5.0)
+            self.assertEqual(feat.apparent_power_calculated_kva.unit, "kVA")
+            self.assertIsNotNone(feat.apparent_power_kva, msg=f"unit={bad_s_unit!r}")
+            self.assertAlmostEqual(feat.apparent_power_kva.value, 5.0)
+            self.assertEqual(feat.apparent_power_kva.unit, "kVA")
+            self.assertEqual(feat.apparent_power_kva.evidence, EvidenceClassification.CALCULATED)
+
+            # Explicit diagnostics emitted for invalid measured S and fallback selection
+            self.assertTrue(
+                any(
+                    i.code == "ERR_INCOMPATIBLE_UNITS"
+                    and i.field_name == "apparent_power"
+                    and i.severity == IssueSeverity.CRITICAL
+                    for i in issues
+                ),
+                msg=f"Missing ERR_INCOMPATIBLE_UNITS for unit={bad_s_unit!r}: {issues}",
+            )
+            self.assertTrue(
+                any(
+                    i.code == "WARN_CALCULATED_FALLBACK_USED"
+                    and i.field_name == "apparent_power"
+                    and i.severity == IssueSeverity.WARNING
+                    for i in issues
+                ),
+                msg=f"Missing WARN_CALCULATED_FALLBACK_USED for unit={bad_s_unit!r}: {issues}",
+            )
+
+            # PF calculated from P=3 kW and valid calculated S=5 kVA -> +0.6
+            self.assertIsNotNone(feat.power_factor_calculated, msg=f"unit={bad_s_unit!r}")
+            self.assertAlmostEqual(feat.power_factor_calculated.value, 0.6)
+            self.assertEqual(feat.power_factor_calculated.unit, "ratio")
+            self.assertEqual(feat.power_factor_calculated.evidence, EvidenceClassification.CALCULATED)
+
+        # Export sign convention control: P=-3 kW, Q=4 kVAR, invalid measured S=1.0 mVA -> PF=-0.6
+        rec_exp = self._record(
+            p=self._m(-3.0, "kW"),
+            q=self._m(4.0, "kVAR"),
+            s=self._m(1.0, "mVA"),
+        )
+        feat_exp, iss_exp = self.engine.compute_record_features(rec_exp)
+        self.assertIsNotNone(feat_exp.apparent_power_kva)
+        self.assertAlmostEqual(feat_exp.apparent_power_kva.value, 5.0)
+        self.assertEqual(feat_exp.apparent_power_kva.unit, "kVA")
+        self.assertIsNotNone(feat_exp.power_factor_calculated)
+        self.assertAlmostEqual(feat_exp.power_factor_calculated.value, -0.6)
+        self.assertTrue(any(i.code == "ERR_INCOMPATIBLE_UNITS" for i in iss_exp))
+        self.assertTrue(any(i.code == "WARN_CALCULATED_FALLBACK_USED" for i in iss_exp))
 
 
 if __name__ == "__main__":

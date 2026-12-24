@@ -117,8 +117,8 @@ The GridPulse architecture is built upon a validated, production-grade foundatio
   - **Hosting**: Vercel (Next.js Application), Firebase, Supabase Storage
 
 - **Testing & Quality Assurance**:
-  - **Frontend / Integration**: Vitest, Playwright
-  - **Scientific Engine**: pytest (Python unit & numerical validation suites)
+  - **Frontend / Integration**: Vitest, Playwright (planned)
+  - **Scientific Engine**: Python standard library `unittest` (`.\.venv\Scripts\python.exe -m unittest discover -s scientific/tests -p "test_*.py" -v`)
   - **Code Quality**: TypeScript strict mode (`tsc --noEmit`), ESLint, Prettier
 
 ---
@@ -194,12 +194,22 @@ gridpulse/
 
 ## 6. Current Development Status
 
-**Current Phase: Phase 1 — Development Foundation**
+**Current Phase: Phase 2 — Deterministic Scientific Engine (Steps 1–6 Implemented & Hardened)**
 
-- Next.js 16 + TypeScript + Tailwind CSS initialized and verified.
-- shadcn/ui (Base UI + Nova preset) configured.
-- ESLint and Prettier configured and passing.
-- Python 3.12 scientific virtual environment initialized with NumPy, Pandas, SciPy, and scikit-learn.
-- Repository architecture established.
-- Security boundaries, `.gitignore`, and `.env.example` templates locked.
-- _Notice_: Scientific algorithms, thermal calculations, transformer loading analytics, AI prompts, and customer dashboards are **not yet implemented**. They are formally scheduled for **Phase 2 (Scientific Engine & Core Intelligence)** and subsequent phases.
+- **Implemented Foundation**:
+  - Next.js 16 + TypeScript + Tailwind CSS scaffolding, shadcn/ui (Base UI + Nova preset), ESLint, and Prettier configured and passing.
+  - Python 3.12 scientific virtual environment (`.venv`) configured with NumPy, Pandas, SciPy, and scikit-learn.
+  - Repository structure, `.gitignore`, and `.env.example` templates established.
+- **Implemented Scientific Engine Modules (Steps 1–6)**:
+  - Shared immutable contracts, evidence/quality enums, canonical unit registry, and lossless JSON result serialization (`scientific/contracts/`).
+  - Raw telemetry ingestion parser (`scientific/ingestion/`).
+  - Telemetry data validation engine (`scientific/validation/`).
+  - Deterministic electrical calculations (`scientific/features/calculations.py`, `engine.py`).
+  - Transformer loading and overload analytics (`scientific/features/loading.py`).
+  - IEEE/IEC transformer thermal and insulation-aging engine (`scientific/thermal/`).
+  - Phase imbalance, symmetrical components, and evidence-grounded derating engine (`scientific/imbalance/`).
+- **Not Yet Implemented / Planned**:
+  - End-to-end Steps 1–6 pipeline orchestrator.
+  - Phase 2 Step 7 (statistical anomaly detection) and Step 8 (decision intelligence) — currently contract definitions only.
+  - Backend/API/cloud integrations (FastAPI service bridge, Firebase Auth, Firestore, Supabase Storage, Groq/Gemini synthesis).
+  - Product UI dashboards, application-level automated test suites (Vitest/Playwright), production deployment, and external customer/field validation.

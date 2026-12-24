@@ -28,6 +28,7 @@ from scientific.contracts.issues import (
     ProcessingIssue,
 )
 from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
+from scientific.validation.rules import MeasurementType, UNIT_NORMALIZATION_TO_CANONICAL
 
 _UNUSABLE_QUALITIES = frozenset({
     MeasurementQuality.BAD,
@@ -188,33 +189,33 @@ def _check_input_quality(
 # Any apparent power is converted to its canonical kVA equivalent before comparison.
 NEAR_ZERO_APPARENT_POWER_KVA: float = 1e-6
 
-# Unit conversion factors to canonical base (kW, kVAR, kVA)
+# Unit conversion factors to canonical base (kW, kVAR, kVA), derived directly
+# from UNIT_NORMALIZATION_TO_CANONICAL to prevent competing conversion tables.
+# Keys preserve exact SI case so milliwatt/millivar/milliVA ("m") are never
+# conflated with megawatt/megavar/megaVA ("M").
 POWER_SCALE_TO_CANONICAL: Dict[str, float] = {
-    # Active
-    "w": 1e-3,
-    "kw": 1.0,
-    "mw": 1e3,
-    # Reactive
-    "var": 1e-3,
-    "kvar": 1.0,
-    "mvar": 1e3,
-    # Apparent
-    "va": 1e-3,
-    "kva": 1.0,
-    "mva": 1e3,
+    unit_symbol: scale
+    for mtype in (
+        MeasurementType.ACTIVE_POWER,
+        MeasurementType.REACTIVE_POWER,
+        MeasurementType.APPARENT_POWER,
+    )
+    for unit_symbol, (scale, _) in UNIT_NORMALIZATION_TO_CANONICAL[mtype].items()
 }
 
-# Derived apparent power unit matching input prefix
+# Derived apparent power unit matching exact SI input prefix
 POWER_PREFIX_TO_APPARENT_UNIT: Dict[str, str] = {
-    "w": "VA",
-    "kw": "kVA",
-    "mw": "MVA",
+    "W": "VA",
+    "kW": "kVA",
+    "MW": "MVA",
 }
 
 
 def normalize_power_to_canonical_kva(val: float, unit: str) -> Optional[float]:
-    """Converts a power value in W/kW/MW/VAR/kVAR/MVAR/VA/kVA/MVA to canonical kVA/kW/kVAR."""
-    scale = POWER_SCALE_TO_CANONICAL.get(unit.strip().lower())
+    """Converts a power value in exact SI units (W/kW/MW/VAR/kVAR/MVAR/VA/kVA/MVA) to canonical kW/kVAR/kVA."""
+    if not isinstance(unit, str):
+        return None
+    scale = POWER_SCALE_TO_CANONICAL.get(unit.strip())
     if scale is None:
         return None
     return val * scale
@@ -316,21 +317,21 @@ def calculate_apparent_power(
         )
         return None, issues
 
-    # 3. Unit Compatibility Verification
-    p_unit = p.unit.strip().lower()
-    q_unit = q.unit.strip().lower()
+    # 3. Unit Compatibility Verification (exact SI case; never conflate m vs M prefixes)
+    p_unit = p.unit.strip() if isinstance(p.unit, str) else ""
+    q_unit = q.unit.strip() if isinstance(q.unit, str) else ""
 
     # Determine output unit
     out_unit = "kVA"
-    if p_unit == "kw" and q_unit == "kvar":
+    if p_unit == "kW" and q_unit == "kVAR":
         out_unit = "kVA"
         p_val = float(p.value)
         q_val = float(q.value)
-    elif p_unit == "w" and q_unit == "var":
+    elif p_unit == "W" and q_unit == "VAR":
         out_unit = "VA"
         p_val = float(p.value)
         q_val = float(q.value)
-    elif p_unit == "mw" and q_unit == "mvar":
+    elif p_unit == "MW" and q_unit == "MVAR":
         out_unit = "MVA"
         p_val = float(p.value)
         q_val = float(q.value)

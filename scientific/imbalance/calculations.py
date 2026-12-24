@@ -85,7 +85,15 @@ OPERATOR_A2: complex = OPERATOR_A * OPERATOR_A  # exp(j * 4*pi/3) = conj(a)
 
 # Numerical threshold for positive-sequence denominator safety
 NEAR_ZERO_SEQUENCE_THRESHOLD: float = 1e-6
-RECONSTRUCTION_TOLERANCE: float = 1e-9
+# Scale-aware Fortescue inverse-reconstruction tolerances (numerical fidelity check,
+# NOT measurement accuracy):
+#   effective_tolerance = RECONSTRUCTION_TOLERANCE + RECONSTRUCTION_REL_TOLERANCE * max(|Xa|, |Xb|, |Xc|)
+# IEEE 754 float64 forward+inverse Fortescue rounding error scales linearly with
+# input magnitude (~1e-15 relative). Combining a tiny absolute floor (1e-15) with
+# a relative term (1e-12, ~1000x margin above float64 rounding) prevents both
+# vacuous checks near zero and false rejections on large-magnitude phasors.
+RECONSTRUCTION_TOLERANCE: float = 1e-15
+RECONSTRUCTION_REL_TOLERANCE: float = 1e-12
 
 _ALLOWED_ANGLE_DEG_UNITS = frozenset({"degrees", "deg", "degree", "°"})
 _UNUSABLE_QUALITIES = frozenset({
@@ -673,13 +681,20 @@ def calculate_symmetrical_components(
         )
         return None, issues
 
-    # 5. Reconstruction fidelity verification
+    # 5. Reconstruction fidelity verification (scale-aware numerical tolerance)
     err_a = abs(c_a - ca_rec)
     err_b = abs(c_b - cb_rec)
     err_c = abs(c_c - cc_rec)
     max_recon_err = max(err_a, err_b, err_c)
+    max_input_mag = max(abs(c_a), abs(c_b), abs(c_c))
+    effective_tolerance = RECONSTRUCTION_TOLERANCE + RECONSTRUCTION_REL_TOLERANCE * max_input_mag
 
-    if not math.isfinite(max_recon_err) or max_recon_err > RECONSTRUCTION_TOLERANCE:
+    if (
+        not math.isfinite(max_recon_err)
+        or not math.isfinite(max_input_mag)
+        or not math.isfinite(effective_tolerance)
+        or max_recon_err > effective_tolerance
+    ):
         issues.append(
             ProcessingIssue(
                 stage=stage_name,
@@ -687,7 +702,9 @@ def calculate_symmetrical_components(
                 code=ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED,
                 message=(
                     f"Symmetrical component reconstruction residual ({max_recon_err:.6e} {unit}) "
-                    f"exceeds tolerance ({RECONSTRUCTION_TOLERANCE:.1e} {unit}). Sequence transformation invalid."
+                    f"exceeds effective tolerance ({effective_tolerance:.6e} {unit} = "
+                    f"{RECONSTRUCTION_TOLERANCE:.1e} + {RECONSTRUCTION_REL_TOLERANCE:.1e} * "
+                    f"{max_input_mag:.6e}). Sequence transformation invalid."
                 ),
                 field_name=f"{quantity_type.lower()}_symmetrical_reconstruction",
                 timestamp=ts,

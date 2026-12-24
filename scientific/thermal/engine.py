@@ -554,7 +554,7 @@ class ThermalCalculationEngine:
             if amb_usable:
                 amb_meas = Measurement(
                     value=float(raw_amb),
-                    unit="°C",
+                    unit="degC",
                     evidence=EvidenceClassification.MEASURED,
                     quality=MeasurementQuality.GOOD,
                     timestamp=ts_k,
@@ -915,7 +915,7 @@ class ThermalCalculationEngine:
             if has_oil_sensor:
                 top_oil_temp = Measurement(
                     value=float(raw_oil),
-                    unit="°C",
+                    unit="degC",
                     evidence=EvidenceClassification.MEASURED,
                     quality=MeasurementQuality.GOOD,
                     timestamp=ts_k,
@@ -963,7 +963,7 @@ class ThermalCalculationEngine:
                     )
                     top_oil_temp = Measurement(
                         value=oil_temp_val,
-                        unit="°C",
+                        unit="degC",
                         evidence=oil_ev,
                         quality=prev_step_oil_quality,
                         timestamp=ts_k,
@@ -998,7 +998,7 @@ class ThermalCalculationEngine:
             if has_hs_sensor:
                 hot_spot_temp = Measurement(
                     value=float(raw_hs),
-                    unit="°C",
+                    unit="degC",
                     evidence=EvidenceClassification.MEASURED,
                     quality=MeasurementQuality.GOOD,
                     timestamp=ts_k,
@@ -1068,7 +1068,7 @@ class ThermalCalculationEngine:
                     )
                     hot_spot_temp = Measurement(
                         value=hs_temp_val,
-                        unit="°C",
+                        unit="degC",
                         evidence=hs_ev,
                         quality=hs_q,
                         timestamp=ts_k,
@@ -1130,7 +1130,7 @@ class ThermalCalculationEngine:
                 if faa_val is not None:
                     faa_meas = Measurement(
                         value=faa_val,
-                        unit="",
+                        unit="ratio",
                         evidence=rate_evidence,
                         quality=rate_quality,
                         timestamp=ts_k,
@@ -1148,7 +1148,7 @@ class ThermalCalculationEngine:
                 if v_val is not None:
                     v_meas = Measurement(
                         value=v_val,
-                        unit="",
+                        unit="ratio",
                         evidence=rate_evidence,
                         quality=rate_quality,
                         timestamp=ts_k,
@@ -1186,7 +1186,7 @@ class ThermalCalculationEngine:
                         if math.isfinite(lol_increment):
                             interval_lol_meas = Measurement(
                                 value=lol_increment,
-                                unit="h",
+                                unit="hours",
                                 evidence=selected_rate.evidence,
                                 quality=selected_rate.quality,
                                 timestamp=ts_k,
@@ -1227,7 +1227,7 @@ class ThermalCalculationEngine:
                     last_rate = faa_meas if aging_standard == AgingStandardPreference.IEEE else v_meas
                     interval_lol_meas = Measurement(
                         value=0.0,
-                        unit="h",
+                        unit="hours",
                         evidence=(last_rate.evidence if last_rate else EvidenceClassification.UNKNOWN),
                         quality=(last_rate.quality if last_rate else MeasurementQuality.GOOD),
                         timestamp=ts_k,
@@ -1553,7 +1553,7 @@ class ThermalCalculationEngine:
             else:
                 cum_lol_meas = Measurement(
                     value=total_eq_hours,
-                    unit="h",
+                    unit="hours",
                     evidence=cum_evidence,
                     quality=cum_quality,
                     timestamp=timestamps[-1],
@@ -1575,7 +1575,7 @@ class ThermalCalculationEngine:
                                 raise OverflowError("Non-finite loss-of-life percentage.")
                             lol_percent_meas = Measurement(
                                 value=pct_val,
-                                unit="%",
+                                unit="percent",
                                 evidence=cum_evidence,
                                 quality=cum_quality,
                                 timestamp=timestamps[-1],

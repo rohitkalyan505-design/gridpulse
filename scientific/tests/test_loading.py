@@ -868,6 +868,45 @@ class TestStage3532ContractCompleteness(unittest.TestCase):
             any(i.code == ERR_ASSET_ID_MISMATCH and i.severity == IssueSeverity.CRITICAL for i in iss_bad)
         )
 
+    def test_s15_normalize_apparent_power_rejects_empty_and_wrong_case_units(self):
+        ts = datetime(2026, 9, 23, 12, 0, 0, tzinfo=timezone.utc)
+        for bad_unit in ("", "   ", None):
+            m = Measurement(100.0, "kVA", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            object.__setattr__(m, "unit", bad_unit)
+            val, issue = normalize_apparent_power_to_canonical_kva(m)
+            self.assertIsNone(val, msg=f"Expected None for unit={bad_unit!r}")
+            self.assertIsNotNone(issue)
+            self.assertEqual(issue.code, "ERR_MISSING_UNIT")
+            self.assertEqual(issue.severity, IssueSeverity.CRITICAL)
+
+        for incompatible_unit in ("mVA", "kva", "va", "mva", "kW"):
+            m = Measurement(100.0, incompatible_unit, EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            val, issue = normalize_apparent_power_to_canonical_kva(m)
+            self.assertIsNone(val, msg=f"Expected None for unit={incompatible_unit!r}")
+            self.assertIsNotNone(issue)
+            self.assertEqual(issue.code, "ERR_INCOMPATIBLE_UNIT")
+            self.assertEqual(issue.severity, IssueSeverity.CRITICAL)
+
+        # Valid exact SI conversions still succeed
+        self.assertAlmostEqual(
+            normalize_apparent_power_to_canonical_kva(
+                Measurement(2500.0, "VA", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            )[0],
+            2.5,
+        )
+        self.assertAlmostEqual(
+            normalize_apparent_power_to_canonical_kva(
+                Measurement(500.0, "kVA", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            )[0],
+            500.0,
+        )
+        self.assertAlmostEqual(
+            normalize_apparent_power_to_canonical_kva(
+                Measurement(1.2, "MVA", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+            )[0],
+            1200.0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

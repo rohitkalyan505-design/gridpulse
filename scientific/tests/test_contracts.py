@@ -179,16 +179,57 @@ class TestUnitMetadata(unittest.TestCase):
     """Validates basic unit metadata catalog."""
 
     def test_canonical_units_catalog(self):
-        self.assertIn("V", CANONICAL_UNITS)
-        self.assertIn("A", CANONICAL_UNITS)
-        self.assertIn("kW", CANONICAL_UNITS)
-        self.assertIn("kVA", CANONICAL_UNITS)
-        self.assertIn("degC", CANONICAL_UNITS)
-        self.assertIn("Hz", CANONICAL_UNITS)
+        expected_canonical = {
+            "V": ("voltage", "V"),
+            "kV": ("voltage", "V"),
+            "A": ("current", "A"),
+            "mA": ("current", "A"),
+            "kA": ("current", "A"),
+            "W": ("active_power", "kW"),
+            "kW": ("active_power", "kW"),
+            "MW": ("active_power", "kW"),
+            "VAR": ("reactive_power", "kVAR"),
+            "kVAR": ("reactive_power", "kVAR"),
+            "MVAR": ("reactive_power", "kVAR"),
+            "VA": ("apparent_power", "kVA"),
+            "kVA": ("apparent_power", "kVA"),
+            "MVA": ("apparent_power", "kVA"),
+            "degC": ("temperature", "degC"),
+            "C": ("temperature", "degC"),
+            "°C": ("temperature", "degC"),
+            "K": ("temperature_difference", "K"),
+            "Hz": ("frequency", "Hz"),
+            "pu": ("dimensionless", "pu"),
+            "percent": ("dimensionless", "percent"),
+            "%": ("dimensionless", "percent"),
+            "ratio": ("dimensionless", "ratio"),
+            "hours": ("time", "hours"),
+            "h": ("time", "hours"),
+            "seconds": ("time", "seconds"),
+            "degrees": ("angle", "degrees"),
+            "deg": ("angle", "degrees"),
+            "degree": ("angle", "degrees"),
+            "°": ("angle", "degrees"),
+        }
+        for symbol, (dim, canon) in expected_canonical.items():
+            self.assertIn(symbol, CANONICAL_UNITS, msg=f"Missing {symbol!r} in CANONICAL_UNITS")
+            meta = CANONICAL_UNITS[symbol]
+            self.assertEqual(meta.dimension, dim, msg=f"Wrong dimension for {symbol!r}")
+            self.assertEqual(meta.canonical_unit, canon, msg=f"Wrong canonical unit for {symbol!r}")
 
-        v_unit = CANONICAL_UNITS["V"]
-        self.assertEqual(v_unit.dimension, "voltage")
-        self.assertEqual(v_unit.canonical_unit, "V")
+    def test_measurement_rejects_empty_whitespace_and_non_string_units(self):
+        ts = datetime(2026, 9, 23, 12, 0, 0, tzinfo=timezone.utc)
+        for bad_unit in ("", " ", "   \t\n", None, 123):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for unit={bad_unit!r}"):
+                Measurement(
+                    value=10.0,
+                    unit=bad_unit,  # type: ignore[arg-type]
+                    evidence=EvidenceClassification.MEASURED,
+                    quality=MeasurementQuality.GOOD,
+                    timestamp=ts,
+                )
+            with self.assertRaises(ValueError, msg=f"Expected ValueError in create_missing for unit={bad_unit!r}"):
+                Measurement.create_missing(unit=bad_unit, timestamp=ts)  # type: ignore[arg-type]
 
 
 class TestTransformerAssetSpec(unittest.TestCase):

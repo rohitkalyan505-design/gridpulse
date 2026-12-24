@@ -2329,6 +2329,54 @@ class TestStage343SolverNumericalSafety(unittest.TestCase):
                 if fname == "reference_life_hours":
                     self.assertIsNone(res[0].loss_of_life_percent)
 
+    def test_s15_thermal_output_units_canonical(self):
+        from scientific.contracts.measurement import CANONICAL_UNITS
+
+        params = make_valid_ieee_params(asset_id="TX-01")
+        t1 = self.t0 + timedelta(hours=1)
+        res, issues = self.engine.analyze_batch(
+            ThermalAnalysisInput(
+                asset_id="TX-01",
+                loading_results=[make_loading_record(1.0, self.t0), make_loading_record(1.0, t1)],
+                thermal_parameters=params,
+                insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEEE,
+                aging_standard=AgingStandardPreference.IEEE,
+                ambient_temperature_series=[30.0, 30.0],
+                measured_top_oil_series=[85.0, 85.0],
+                measured_hot_spot_series=[110.0, 110.0],
+                continuity_tolerance_seconds=7200.0,
+            )
+        )
+        self.assertEqual(len(res), 2)
+        for state in res:
+            self.assertEqual(state.ambient_temp_c.unit, "degC")
+            self.assertEqual(state.top_oil_temp_c.unit, "degC")
+            self.assertEqual(state.hot_spot_temp_c.unit, "degC")
+            self.assertEqual(state.top_oil_rise_k.unit, "K")
+            self.assertEqual(state.hot_spot_rise_k.unit, "K")
+            self.assertEqual(state.aging_acceleration_factor_faa.unit, "ratio")
+            self.assertEqual(state.relative_ageing_rate_v.unit, "ratio")
+            self.assertEqual(state.forward_interval_result.equivalent_aging_hours.unit, "hours")
+            self.assertEqual(state.cumulative_aging_hours.unit, "hours")
+            self.assertEqual(state.loss_of_life_percent.unit, "percent")
+            for meas in (
+                state.ambient_temp_c,
+                state.top_oil_temp_c,
+                state.hot_spot_temp_c,
+                state.top_oil_rise_k,
+                state.hot_spot_rise_k,
+                state.aging_acceleration_factor_faa,
+                state.relative_ageing_rate_v,
+                state.forward_interval_result.equivalent_aging_hours,
+                state.cumulative_aging_hours,
+                state.loss_of_life_percent,
+            ):
+                self.assertIn(meas.unit, CANONICAL_UNITS)
+        # Ensure K is strictly separated from absolute Celsius temperature
+        self.assertEqual(CANONICAL_UNITS["K"].dimension, "temperature_difference")
+        self.assertEqual(CANONICAL_UNITS["degC"].dimension, "temperature")
+
 
 if __name__ == "__main__":
     unittest.main()

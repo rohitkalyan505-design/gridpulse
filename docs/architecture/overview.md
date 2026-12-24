@@ -2,10 +2,12 @@
 
 ## Status Demarcation
 
-- **CURRENT (Phase 1 & Phase 2 Steps 1–3)**: Development Foundation, Scientific Architecture, Data Validation, and Deterministic Electrical Calculations. Next.js 16 App Router, TypeScript, Tailwind CSS, shadcn/ui, Prettier, ESLint, Python 3.12 scientific virtual environment (`.venv`), repository scaffolding, security boundaries, formal Scientific Engine Architecture & Shared Contracts (`scientific/contracts/`), data validation engine (`scientific/validation/`), and deterministic electrical calculations (`scientific/features/`).
-- **PLANNED (Phase 2 Step 4+)**: Python Scientific Engine Domain Implementations (IEEE/IEC transformer loading, thermal degradation modeling, symmetrical component unbalance, statistical anomaly detection, decision intelligence).
-- **PLANNED (Phase 3)**: Core Services & Infrastructure (Firebase Auth, Firestore asset graph, Supabase Storage client, Groq/Gemini synthesis, FastAPI service bridge).
-- **FUTURE (Phase 4+)**: Customer Intelligence Interfaces (executive dashboards, high-resolution load profiles, automated utility reporting, enterprise DISCOM integrations).
+- **CURRENT (Phase 1 & Phase 2 Steps 1–6)**: Development Foundation and Deterministic Scientific Engine Modules (hardened through Stage 3.6):
+  - Next.js 16 App Router, TypeScript, Tailwind CSS, shadcn/ui, Prettier, ESLint, Python 3.12 scientific virtual environment (`.venv`), repository scaffolding, and security baseline templates.
+  - Shared Scientific Contracts (`scientific/contracts/`), Raw Telemetry Ingestion Parser (`scientific/ingestion/`), Data Validation Engine (`scientific/validation/`), Deterministic Electrical Calculations (`scientific/features/calculations.py`, `engine.py`), Transformer Loading & Overload Analytics (`scientific/features/loading.py`), IEEE/IEC Thermal & Aging Engine (`scientific/thermal/`), and Phase Imbalance / Symmetrical Components / Derating Engine (`scientific/imbalance/`).
+- **PLANNED (Phase 2 Steps 7–8 & Pipeline Orchestration)**: Statistical anomaly detection (`scientific/anomaly/` currently contracts only), decision intelligence (`scientific/decisions/` currently contracts only), and end-to-end Steps 1–6 pipeline orchestration.
+- **PLANNED (Phase 3)**: Core Services & Infrastructure (Firebase Auth, Firestore asset graph, Supabase Storage client, Groq/Gemini synthesis, FastAPI service bridge, and application security hardening).
+- **FUTURE (Phase 4+)**: Customer Intelligence Interfaces (executive dashboards, high-resolution load profiles, automated utility reporting, enterprise DISCOM integrations, and field validation).
 
 ## Component Architecture
 

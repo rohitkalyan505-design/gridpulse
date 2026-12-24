@@ -35,8 +35,9 @@ from scientific.features.loading import (
 from scientific.validation.contracts import ValidatedTelemetryBatch, ValidatedTelemetryRecord
 
 # Derived directly from the single CANONICAL_UNITS registry (zero competing unit table).
+# Preserve exact SI casing so milli ("m") and mega ("M") prefixes are never conflated.
 _APPARENT_POWER_UNITS = frozenset(
-    symbol.lower()
+    symbol
     for symbol, meta in CANONICAL_UNITS.items()
     if meta.dimension == "apparent_power"
 )
@@ -47,13 +48,11 @@ def _is_valid_unit_for_dimension(unit: Optional[str], expected_dimension: Option
         return True
     if not unit or not isinstance(unit, str):
         return False
-    clean = unit.strip().lower()
+    clean = unit.strip()
     if expected_dimension == "apparent_power":
         return clean in _APPARENT_POWER_UNITS
-    return any(
-        symbol.lower() == clean and meta.dimension == expected_dimension
-        for symbol, meta in CANONICAL_UNITS.items()
-    )
+    meta = CANONICAL_UNITS.get(clean)
+    return meta is not None and meta.dimension == expected_dimension
 
 
 def _is_usable_measurement(

@@ -167,30 +167,33 @@ def normalize_apparent_power_to_canonical_kva(
             field_name="apparent_power",
         )
 
-    unit = (apparent_power.unit or "kVA").strip()
-    unit_lower = unit.lower()
-
-    if unit_lower == "kva":
-        return float(val), None
-    elif unit_lower == "va":
-        return float(val) / 1000.0, None
-    elif unit_lower == "mva":
-        return float(val) * 1000.0, None
-    else:
-        # Check canonical unit metadata
-        meta = CANONICAL_UNITS.get(unit)
-        if meta and meta.dimension == "apparent_power":
-            # Native scaling
-            if meta.canonical_unit == "kVA":
-                return float(val), None
-
+    raw_unit = apparent_power.unit
+    if not isinstance(raw_unit, str) or not raw_unit.strip():
         return None, ProcessingIssue(
             stage="loading_analysis",
             severity=IssueSeverity.CRITICAL,
-            code="ERR_INCOMPATIBLE_UNIT",
-            message=f"Incompatible unit '{unit}' for apparent power. Expected VA, kVA, or MVA.",
+            code="ERR_MISSING_UNIT",
+            message="Apparent power unit is missing, empty, or whitespace-only. kVA is never assumed.",
             field_name="apparent_power.unit",
         )
+
+    unit = raw_unit.strip()
+    meta = CANONICAL_UNITS.get(unit)
+    if meta is not None and meta.dimension == "apparent_power":
+        if unit == "kVA":
+            return float(val), None
+        if unit == "VA":
+            return float(val) / 1000.0, None
+        if unit == "MVA":
+            return float(val) * 1000.0, None
+
+    return None, ProcessingIssue(
+        stage="loading_analysis",
+        severity=IssueSeverity.CRITICAL,
+        code="ERR_INCOMPATIBLE_UNIT",
+        message=f"Incompatible unit '{unit}' for apparent power. Expected VA, kVA, or MVA.",
+        field_name="apparent_power.unit",
+    )
 
 
 # ==============================================================================

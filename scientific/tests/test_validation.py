@@ -1138,6 +1138,23 @@ class TestStage32IngestionParserHardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             RawTelemetryBatch(self.asset_id, 60, ingestion_timestamp=self.ist)
 
+    def test_s15_unit_aliases_and_empty_unit_rejection(self):
+        from scientific.validation.rules import MeasurementType, normalize_value_to_canonical
+
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.CURRENT_A, 500.0, "mA"), (0.5, "A"))
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.CURRENT_A, 2.0, "kA"), (2000.0, "A"))
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.REACTIVE_POWER, 3.0, "MVAR"), (3000.0, "kVAR"))
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.AMBIENT_TEMPERATURE, 35.0, "C"), (35.0, "degC"))
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.AMBIENT_TEMPERATURE, 35.0, "°C"), (35.0, "degC"))
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.POWER_FACTOR, 92.0, "%"), (0.92, "ratio"))
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.POWER_FACTOR, 92.0, "percent"), (0.92, "ratio"))
+        self.assertEqual(normalize_value_to_canonical(MeasurementType.POWER_FACTOR, 0.92, "pu"), (0.92, "ratio"))
+        for bad_unit in ("", "   ", "psi", "mW", "mVA", "mVAR", "degF"):
+            self.assertIsNone(
+                normalize_value_to_canonical(MeasurementType.ACTIVE_POWER, 10.0, bad_unit),
+                msg=f"unit={bad_unit!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

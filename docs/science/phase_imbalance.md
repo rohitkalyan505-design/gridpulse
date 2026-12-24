@@ -48,8 +48,9 @@ Fortescue Symmetrical Components (When Complex Phasors Valid)
       Xa' = X0 + X1 + X2
       Xb' = X0 + a^2*X1 + a*X2
       Xc' = X0 + a*X1 + a^2*X2
-      Residual = max(|Xa - Xa'|, |Xb - Xb'|, |Xc - Xc'|) <= 1e-9 (RECONSTRUCTION_TOLERANCE)
-      If Residual > 1e-9 or non-finite: Reject with ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED
+      Residual = max(|Xa - Xa'|, |Xb - Xb'|, |Xc - Xc'|)
+      effective_tolerance = 1e-15 + 1e-12 * max(|Xa|, |Xb|, |Xc|)
+      If Residual > effective_tolerance or non-finite: Reject with ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED
   - Sequence Ratios (if |X1| > 1e-6):
       VUF = 100 * |V2| / |V1|  (IEC 61000-4-30 / IEC 60076)
       CUF = 100 * |I2| / |I1|
@@ -159,8 +160,10 @@ For valid complex RMS phasors $\mathbf{X}_a, \mathbf{X}_b, \mathbf{X}_c$:
    $$\mathbf{X}_b' = \mathbf{X}_0 + \alpha^2 \mathbf{X}_1 + \alpha \mathbf{X}_2$$
    $$\mathbf{X}_c' = \mathbf{X}_0 + \alpha \mathbf{X}_1 + \alpha^2 \mathbf{X}_2$$
    $$\text{Residual}_{\max} = \max\left(|\mathbf{X}_a - \mathbf{X}_a'|, |\mathbf{X}_b - \mathbf{X}_b'|, |\mathbf{X}_c - \mathbf{X}_c'|\right)$$
-   - The contract defines $\text{RECONSTRUCTION\_TOLERANCE} = 10^{-9}$ (expressed in primary units: Volts or Amperes).
-   - If $\text{Residual}_{\max} > 10^{-9}$ or if the residual is non-finite, the transformation fails closed: symmetrical components return `None`, `status="UNKNOWN"`, and structured diagnostic `ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED` is emitted.
+   - The contract defines a scale-aware numerical tolerance (distinguished from physical measurement accuracy):
+     $$\text{effective\_tolerance} = \text{RECONSTRUCTION\_TOLERANCE} + \text{RECONSTRUCTION\_REL\_TOLERANCE} \times \max(|\mathbf{X}_a|, |\mathbf{X}_b|, |\mathbf{X}_c|)$$
+     where $\text{RECONSTRUCTION\_TOLERANCE} = 10^{-15}$ (absolute floor) and $\text{RECONSTRUCTION\_REL\_TOLERANCE} = 10^{-12}$ (relative tolerance, providing roughly three orders of magnitude margin above IEEE 754 `float64` Fortescue rounding error of $\sim 10^{-15}$ relative while preventing both vacuous checks near zero and false rejections on large-magnitude phasors).
+   - If $\text{Residual}_{\max} > \text{effective\_tolerance}$ or if the residual, maximum magnitude, or effective tolerance is non-finite, the transformation fails closed: symmetrical components return `None`, `status="UNKNOWN"`, and structured diagnostic `ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED` is emitted.
 
 5. **Sequence Unbalance Ratios:**
    - **Voltage Unbalance Factor (VUF):**
@@ -221,7 +224,7 @@ Derating is safety-sensitive: GridPulse explicitly enforces that **imbalance per
 | `ERR_INCOMPLETE_THREE_PHASE_TELEMETRY` | WARNING | Telemetry missing for one or more phases (Phase A, B, or C). Imbalance calculation rejected without zero-fill. |
 | `ERR_MISMATCHED_PHASE_TIMESTAMPS` | CRITICAL | Phase timestamps diverge by $> 1.0\,\text{s}$. Asynchronous observations cannot be combined. |
 | `ERR_MISSING_TIMESTAMP` | CRITICAL | Measurement timestamp missing, timezone-naive, or unestablished. Wall-clock synthesis strictly prohibited. |
-| `ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED` | CRITICAL | Inverse sequence reconstruction residual exceeds $10^{-9}$ primary units or is non-finite. |
+| `ERR_RECONSTRUCTION_TOLERANCE_EXCEEDED` | CRITICAL | Inverse sequence reconstruction residual exceeds the scale-aware effective tolerance (`1e-15 + 1e-12 * max(|Xa|, |Xb|, |Xc|)`) or is non-finite. |
 | `ERR_UNVALIDATED_DERATING_PARAMETERS` | CRITICAL | Parameters unverified, lack approved provenance, or source class is unsuitable for the parameter. |
 | `ERR_MISSING_PHASOR_ANGLES` | WARNING | Telemetry contains magnitudes only. Symmetrical components rejected without angle fabrication. |
 | `ERR_INVALID_PHASE_IDENTIFICATION` | CRITICAL | Phase tag does not match required A, B, C, or N identity. |
@@ -248,20 +251,19 @@ Derating is safety-sensitive: GridPulse explicitly enforces that **imbalance per
 
 ---
 
-## 7. Verification and Test Results
+## 7. Verification and Test Execution
 
-Run the complete scientific verification suite via:
+Run the complete scientific verification suite from the repository root using the project virtual environment and standard library `unittest`:
+
 ```powershell
-python -m pytest -v
-```
-or standard library unittest:
-```powershell
-python -m unittest discover -s scientific -p "test_*.py" -v
+.\.venv\Scripts\python.exe -m unittest discover -s scientific/tests -p "test_*.py" -v
 ```
 
-**Results (Stage 2 verification via `unittest`):**
+Run only the phase imbalance test module with:
 
-- Total tests: **190 passed** (163 baseline + 27 Stage 2 regression tests across validation, loading, thermal, and imbalance).
-- Skipped / Failed: **0**.
-- Note: `pytest` is not installed in `.venv`; verification uses standard library `unittest` (`.\.venv\Scripts\python.exe -m unittest discover -s scientific/tests -p "test_*.py" -v`).
+```powershell
+.\.venv\Scripts\python.exe -m unittest scientific/tests/test_imbalance.py -v
+```
+
+Note: `pytest` is not installed in `.venv`; standard library `unittest` is the active verification runner for the Python scientific engine.
 

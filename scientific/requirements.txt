@@ -1,8 +1,8 @@
 # ==============================================================================
-# GridPulse — Scientific Engine Foundation Dependencies
+# GridPulse — Scientific Engine Dependencies
 # ==============================================================================
-# Phase 1: Environment baseline specification.
-# Note: Algorithms and domain implementations are deferred to Phase 2.
+# Phase 2 scientific runtime specification (Steps 1–6 implemented).
+# Note: Production dependency pinning/locking is managed separately.
 # ==============================================================================
 
 # Core numerical computing & array operations

@@ -80,7 +80,7 @@ _Stage 2 Hardening Notes (S-02, S-03, S-04)_:
 ## 4. Power Factor Validation Domain & Convention
 
 - **Validation Domain**: Physically and mathematically, power factor magnitude cannot exceed unity: $-1.0 \le \text{PF} \le 1.0$.
-- **Sign Convention**: IEEE convention where the sign denotes the direction of reactive power or load characteristic (positive for lagging/inductive power factor, negative for leading/capacitive power factor).
+- **Sign Convention**: GridPulse signed power factor convention ($\text{PF} = P / S$): positive ($\text{PF} > 0$) for active power import/consumption ($P > 0$), and negative ($\text{PF} < 0$) for active power export/generation ($P < 0$). Reactive quadrant information (inductive/lagging vs. capacitive/leading) is tracked separately using $Q$ when available ($Q \ge 0$ inductive/lagging, $Q < 0$ capacitive/leading).
 - **No Calculation in Step 2**: Step 2 strictly validates an _externally supplied_ power factor measurement. Deriving power factor from active and apparent power ($P / S$) is reserved for Step 3 (Electrical Calculations).
 - **Invalid Handling**: Any supplied power factor measurement outside $[-1.0, 1.0]$ is marked `BAD` or `OUT_OF_RANGE`.
 
