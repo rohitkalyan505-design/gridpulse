@@ -139,10 +139,20 @@ class ScientificPipelineResult:
     thermal_states: List[ThermalStateResult] = field(default_factory=list)
     issues: List[ProcessingIssue] = field(default_factory=list)
     stage_status: Dict[str, str] = field(default_factory=dict)
+    config_digest: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
             raise ValueError("run_id must be a deterministic non-empty string.")
+        if self.config_digest is not None:
+            if (
+                not isinstance(self.config_digest, str)
+                or len(self.config_digest) != 64
+                or not all(c in "0123456789abcdefABCDEF" for c in self.config_digest)
+            ):
+                raise ValueError(
+                    f"config_digest must be a 64-character SHA-256 hex string or None, got {self.config_digest!r}."
+                )
         if self.time_window_start is not None:
             _validate_strict_utc_timestamp(self.time_window_start, "time_window_start")
         if self.time_window_end is not None:
@@ -173,6 +183,7 @@ class ScientificPipelineResult:
                 else None
             ),
             "pipeline_version": self.pipeline_version,
+            "config_digest": self.config_digest,
             "stage_status": _to_json_compatible(self.stage_status),
             "provenance": _to_json_compatible(self.provenance),
             "validation_summary": _to_json_compatible(self.validation_summary),

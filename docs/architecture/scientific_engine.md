@@ -274,3 +274,26 @@ Citing an engineering standard (e.g., `IEEE C57.91-2011`, `IEC 60076-7:2018`) do
 | `scientific/decisions/`  | Deterministic Health Index, operating risk classification, and guidance.    | `AssetDecisionResult`                                  |
 | `scientific/tests/`      | Unit tests, physical conservation law tests, and contract verification.     | Automated Test Suite                                   |
 | `scientific/contracts/`  | **Single source of truth** for all shared data types and schemas.           | Shared Contracts Library                               |
+
+---
+
+## 15. Deterministic Pipeline Stage Statuses & Digest Contract (`scientific/pipeline/`)
+
+### Stage-Status Semantics (`ScientificPipelineResult.stage_status`)
+
+| Status | Meaning |
+| :----- | :------ |
+| `COMPLETED` | All applicable records processed and computed with no `CRITICAL` stage issues. |
+| `PARTIAL` | At least one usable result was computed, but one or more records were missing/uncomputed or encountered `CRITICAL` stage issues (including sidecar validation errors). |
+| `FAILED_CLOSED` | Zero usable results were computed for the stage. |
+| `PROVIDED_BATCH` | Ingestion was skipped because the caller supplied a pre-parsed `RawTelemetryBatch`. |
+| `SKIPPED_MISSING_ASSET_SPEC` | Stage requires `TransformerAssetSpec` (loading, imbalance, thermal), which was not supplied. |
+| `SKIPPED_MISSING_CONFIG` | Thermal stage skipped because explicit `ThermalPipelineConfig` (standards and insulation system) was not supplied. |
+| `SKIPPED_EMPTY_BATCH` | Downstream stage skipped because validation produced zero records. |
+| `SKIPPED_UPSTREAM_FAILED` | Downstream stage skipped because an earlier required stage failed closed. |
+
+### Digest & Run-Identity Contract
+
+- **`telemetry_digest`** (`ProvenanceMetadata.telemetry_digest`): SHA-256 hex digest of the **exact caller-supplied input representation** serialized canonically via `_to_json_compatible`. A raw dictionary payload and a semantically equivalent pre-parsed `RawTelemetryBatch` dataclass may therefore produce different `telemetry_digest` and `run_id` values.
+- **`config_digest`** (`ScientificPipelineResult.config_digest`): SHA-256 hex digest over all result-affecting fields of `ScientificPipelineConfig` (excluding `execution_timestamp`), with unambiguous type-tagged mapping keys and strict-UTC datetime normalization.
+- **`run_id`** (`ScientificPipelineResult.run_id`): Deterministic `run-<sha256[:24]>` derived from `(telemetry_digest, config_digest, asset_id, pipeline_version, time_window_start, time_window_end)`. `execution_timestamp` is excluded so repeated executions with identical inputs and configuration yield identical `run_id` values.

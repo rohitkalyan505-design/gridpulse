@@ -817,6 +817,294 @@ class TestDeterministicScientificPipeline(unittest.TestCase):
         with self.assertRaises(TypeError):
             run_scientific_pipeline(payload, bad_cfg)
 
+    # 19. Stage 3.8 A: Phasor sidecar timestamp integrity (container, magnitude, angle, voltage & current)
+    def test_19_phasor_sidecar_timestamp_mismatches_rejected(self) -> None:
+        def _m(v: float, u: str, ts: datetime) -> Measurement[float]:
+            return Measurement(v, u, EvidenceClassification.MEASURED, MeasurementQuality.GOOD, ts)
+
+        payload = {
+            "asset_id": self.asset_id,
+            "nominal_interval_seconds": 900,
+            "records": [{"timestamp": self.t0.isoformat(), "readings": _make_readings()}],
+        }
+
+        # (a) Voltage container timestamp mismatch (key=t0, tp.timestamp=t1)
+        v_container_mis = _make_v_phasor(self.asset_id, self.t1, 230.0)
+        # (b) Voltage phase_b magnitude timestamp mismatch
+        v_mag_mis = ThreePhaseQuantity.from_phasors(
+            mag_a=_m(230.0, "V", self.t0),
+            ang_a=_m(0.0, "degrees", self.t0),
+            mag_b=_m(228.0, "V", self.t1),
+            ang_b=_m(-120.0, "degrees", self.t0),
+            mag_c=_m(232.0, "V", self.t0),
+            ang_c=_m(120.0, "degrees", self.t0),
+            asset_id=self.asset_id,
+            timestamp=self.t0,
+        )
+        # (c) Voltage phase_a angle timestamp mismatch
+        v_ang_mis = ThreePhaseQuantity.from_phasors(
+            mag_a=_m(230.0, "V", self.t0),
+            ang_a=_m(0.0, "degrees", self.t1),
+            mag_b=_m(228.0, "V", self.t0),
+            ang_b=_m(-120.0, "degrees", self.t0),
+            mag_c=_m(232.0, "V", self.t0),
+            ang_c=_m(120.0, "degrees", self.t0),
+            asset_id=self.asset_id,
+            timestamp=self.t0,
+        )
+        for label, bad_v in (
+            ("container", v_container_mis),
+            ("magnitude", v_mag_mis),
+            ("angle", v_ang_mis),
+        ):
+            cfg = ScientificPipelineConfig(
+                execution_timestamp=self.exec_ts,
+                asset_spec=self.spec,
+                imbalance_config=ImbalancePipelineConfig(voltage_phasors_by_ts={self.t0: bad_v}),
+            )
+            res = run_scientific_pipeline(payload, cfg)
+            self.assertTrue(
+                any(
+                    i.code == "ERR_SIDECAR_TIMESTAMP_MISMATCH"
+                    and i.severity == IssueSeverity.CRITICAL
+                    and i.field_name == "voltage_phasors_by_ts"
+                    and i.timestamp == self.t0
+                    for i in res.issues
+                ),
+                msg=f"Missing ERR_SIDECAR_TIMESTAMP_MISMATCH for voltage {label}: {res.issues}",
+            )
+            # Mismatched phasor must NEVER attach symmetrical components
+            self.assertIsNone(res.phase_imbalances[0].voltage_symmetrical_components, msg=label)
+            self.assertEqual(res.stage_status["phase_imbalance"], "PARTIAL", msg=label)
+
+        # (d) Current phasor container mismatch
+        i_mis = ThreePhaseQuantity.from_phasors(
+            mag_a=_m(100.0, "A", self.t1),
+            ang_a=_m(0.0, "degrees", self.t1),
+            mag_b=_m(98.0, "A", self.t1),
+            ang_b=_m(-120.0, "degrees", self.t1),
+            mag_c=_m(102.0, "A", self.t1),
+            ang_c=_m(120.0, "degrees", self.t1),
+            asset_id=self.asset_id,
+            timestamp=self.t1,
+        )
+        cfg_i = ScientificPipelineConfig(
+            execution_timestamp=self.exec_ts,
+            asset_spec=self.spec,
+            imbalance_config=ImbalancePipelineConfig(current_phasors_by_ts={self.t0: i_mis}),
+        )
+        res_i = run_scientific_pipeline(payload, cfg_i)
+        self.assertTrue(
+            any(
+                i.code == "ERR_SIDECAR_TIMESTAMP_MISMATCH"
+                and i.severity == IssueSeverity.CRITICAL
+                and i.field_name == "current_phasors_by_ts"
+                and i.timestamp == self.t0
+                for i in res_i.issues
+            )
+        )
+        self.assertIsNone(res_i.phase_imbalances[0].current_symmetrical_components)
+        self.assertEqual(res_i.stage_status["phase_imbalance"], "PARTIAL")
+
+    # 20. Stage 3.8 B: config_digest exposed on result and to_dict() across all return paths
+    def test_20_config_digest_exposed_consistent_and_validated(self) -> None:
+        from dataclasses import replace as dc_replace
+
+        cfg = self._base_config(asset_spec=self.spec, with_thermal=True)
+        r1 = run_scientific_pipeline(self._valid_payload(), cfg)
+        r2 = run_scientific_pipeline(
+            self._valid_payload(),
+            dc_replace(cfg, execution_timestamp=self.exec_ts + timedelta(days=7)),
+        )
+        r_diff = run_scientific_pipeline(
+            self._valid_payload(),
+            dc_replace(cfg, max_gap_seconds=120.0),
+        )
+        self.assertIsNotNone(r1.config_digest)
+        self.assertEqual(len(r1.config_digest), 64)
+        self.assertEqual(r1.config_digest, r1.to_dict()["config_digest"])
+        self.assertEqual(r1.config_digest, r2.config_digest)
+        self.assertNotEqual(r1.config_digest, r_diff.config_digest)
+
+        # Fail-closed ingestion return path also exposes config_digest
+        r_fail = run_scientific_pipeline({"asset_id": "", "nominal_interval_seconds": 900, "records": []}, cfg)
+        self.assertEqual(r_fail.stage_status["ingestion"], "FAILED_CLOSED")
+        self.assertEqual(r_fail.config_digest, r1.config_digest)
+        self.assertEqual(r_fail.to_dict()["config_digest"], r1.config_digest)
+        json.dumps(r_fail.to_dict(), allow_nan=False)
+
+        # Invalid config_digest rejected by contract
+        with self.assertRaises(ValueError):
+            ScientificPipelineResult(
+                run_id="run-test",
+                asset_id=self.asset_id,
+                time_window_start=None,
+                time_window_end=None,
+                pipeline_version="0.2.0-step1",
+                provenance=None,
+                validation_summary=None,
+                config_digest="not-a-sha256",
+            )
+
+    # 21. Stage 3.8 C: Invalid temperature sidecar scalars explicitly diagnosed and dropped
+    def test_21_invalid_temperature_sidecar_scalars_diagnosed(self) -> None:
+        t3 = self.t0 + timedelta(minutes=45)
+        t4 = self.t0 + timedelta(minutes=60)
+        payload = {
+            "asset_id": self.asset_id,
+            "nominal_interval_seconds": 900,
+            "records": [
+                {"timestamp": ts.isoformat(), "readings": _make_readings()}
+                for ts in (self.t0, self.t1, self.t2, t3, t4)
+            ],
+        }
+        cfg = self._base_config(
+            asset_spec=self.spec,
+            with_thermal=True,
+            amb_map={
+                self.t0: True,           # bool
+                self.t1: float("nan"),   # NaN
+                self.t2: float("inf"),   # +Inf
+                t3: float("-inf"),       # -Inf
+                t4: "30C",               # str
+            },
+            oil_map={
+                self.t0: False,
+                self.t1: "hot",
+                self.t2: float("nan"),
+                t3: 80.0,
+                t4: 78.0,
+            },
+            hs_map={
+                self.t0: 10**400,
+                self.t1: float("inf"),
+                self.t2: None,
+                t3: 100.0,
+                t4: 98.0,
+            },
+        )
+        res = run_scientific_pipeline(payload, cfg)
+        warn_issues = [i for i in res.issues if i.code == "WARN_INVALID_SIDECAR_TEMPERATURE"]
+        # 5 invalid ambient + 3 invalid top-oil + 2 invalid hot-spot = 10 explicit warnings
+        self.assertEqual(len(warn_issues), 10, msg=f"got {[(i.field_name, i.timestamp) for i in warn_issues]}")
+        self.assertTrue(all(i.severity == IssueSeverity.WARNING for i in warn_issues))
+        self.assertIsNone(res.thermal_states[0].ambient_temp_c)
+        self.assertIsNone(res.thermal_states[0].top_oil_temp_c)
+        self.assertIsNone(res.thermal_states[0].hot_spot_temp_c)
+        # Valid entries at t3/t4 preserved cleanly
+        self.assertAlmostEqual(res.thermal_states[3].top_oil_temp_c.value, 80.0)
+        self.assertAlmostEqual(res.thermal_states[3].hot_spot_temp_c.value, 100.0)
+        json.dumps(res.to_dict(), allow_nan=False)
+
+    # 22. Stage 3.8 D: Accurate COMPLETED / PARTIAL / FAILED_CLOSED / SKIPPED stage statuses
+    def test_22_stage_status_completed_partial_failed_closed_and_skipped(self) -> None:
+        # PARTIAL loading & thermal when one record lacks P/Q and measured thermal sensors establish t1
+        pl_partial = {
+            "asset_id": self.asset_id,
+            "nominal_interval_seconds": 900,
+            "records": [
+                {"timestamp": self.t0.isoformat(), "readings": _make_readings(p=None, q=None, s=None)},
+                {"timestamp": self.t1.isoformat(), "readings": _make_readings(p=300.0, q=400.0)},
+            ],
+        }
+        r_partial = run_scientific_pipeline(
+            pl_partial,
+            self._base_config(
+                asset_spec=self.spec,
+                with_thermal=True,
+                oil_map={self.t0: 75.0, self.t1: 75.0},
+                hs_map={self.t0: 95.0, self.t1: 95.0},
+            ),
+        )
+        self.assertEqual(r_partial.stage_status["loading"], "PARTIAL")
+        self.assertEqual(r_partial.stage_status["thermal"], "PARTIAL")
+
+        # FAILED_CLOSED thermal when no record can establish an initial thermal state
+        r_th_closed = run_scientific_pipeline(
+            pl_partial,
+            self._base_config(asset_spec=self.spec, with_thermal=True),
+        )
+        self.assertEqual(r_th_closed.stage_status["thermal"], "FAILED_CLOSED")
+
+        # PARTIAL phase_imbalance when record 0 has mismatched sidecar asset_id while record 1 succeeds
+        r_imb_partial = run_scientific_pipeline(
+            self._valid_payload(),
+            ScientificPipelineConfig(
+                execution_timestamp=self.exec_ts,
+                asset_spec=self.spec,
+                imbalance_config=ImbalancePipelineConfig(
+                    voltage_phasors_by_ts={self.t0: _make_v_phasor("TX-WRONG", self.t0)}
+                ),
+            ),
+        )
+        self.assertEqual(r_imb_partial.stage_status["phase_imbalance"], "PARTIAL")
+
+        # FAILED_CLOSED loading & phase_imbalance when all readings are empty
+        pl_empty_rd = {
+            "asset_id": self.asset_id,
+            "nominal_interval_seconds": 900,
+            "records": [{"timestamp": self.t0.isoformat(), "readings": []}],
+        }
+        r_empty_rd = run_scientific_pipeline(
+            pl_empty_rd,
+            self._base_config(asset_spec=self.spec, with_thermal=False),
+        )
+        self.assertEqual(r_empty_rd.stage_status["loading"], "FAILED_CLOSED")
+        self.assertEqual(r_empty_rd.stage_status["phase_imbalance"], "FAILED_CLOSED")
+        self.assertEqual(r_empty_rd.stage_status["thermal"], "SKIPPED_MISSING_CONFIG")
+
+        # SKIPPED_EMPTY_BATCH and SKIPPED_UPSTREAM_FAILED
+        r_empty_batch = run_scientific_pipeline(
+            {"asset_id": self.asset_id, "nominal_interval_seconds": 900, "records": []},
+            self._base_config(asset_spec=self.spec, with_thermal=True),
+        )
+        self.assertEqual(r_empty_batch.stage_status["features"], "SKIPPED_EMPTY_BATCH")
+        self.assertEqual(r_empty_batch.stage_status["loading"], "SKIPPED_EMPTY_BATCH")
+
+        r_bad_hdr = run_scientific_pipeline(
+            {"asset_id": self.asset_id, "nominal_interval_seconds": -5, "records": []},
+            self._base_config(asset_spec=self.spec, with_thermal=True),
+        )
+        self.assertEqual(r_bad_hdr.stage_status["ingestion"], "FAILED_CLOSED")
+        self.assertEqual(r_bad_hdr.stage_status["validation"], "SKIPPED_UPSTREAM_FAILED")
+
+    # 23. Stage 3.8 E: Unmatched sidecar timestamps sorted deterministically without duplicates
+    def test_23_unmatched_sidecar_timestamps_deterministic_and_deduplicated(self) -> None:
+        orphan_early = self.t0 - timedelta(hours=1)
+        orphan_late = self.t0 + timedelta(days=2)
+        cfg = ScientificPipelineConfig(
+            execution_timestamp=self.exec_ts,
+            asset_spec=self.spec,
+            thermal_config=ThermalPipelineConfig(
+                insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+                thermal_model_standard=ThermalModelStandard.IEEE,
+                aging_standard=AgingStandardPreference.IEEE,
+                thermal_parameters=_make_thermal_params(self.asset_id),
+                continuity_tolerance_seconds=1800.0,
+                ambient_temp_by_ts={orphan_late: 31.0, self.t0: 30.0},
+                top_oil_temp_by_ts={orphan_early: 70.0, self.t0: 75.0},
+                hot_spot_temp_by_ts={orphan_early: 90.0, orphan_late: 95.0},
+            ),
+            imbalance_config=ImbalancePipelineConfig(
+                voltage_phasors_by_ts={orphan_late: _make_v_phasor(self.asset_id, orphan_late)},
+                current_phasors_by_ts={orphan_early: _make_v_phasor(self.asset_id, orphan_early)},
+            ),
+        )
+        res = run_scientific_pipeline(self._valid_payload(), cfg)
+        unmatched = [i for i in res.issues if i.code == "INFO_UNMATCHED_SIDECAR_TIMESTAMP"]
+        expected_pairs = [
+            (orphan_early, "current_phasors_by_ts"),
+            (orphan_early, "hot_spot_temp_by_ts"),
+            (orphan_early, "top_oil_temp_by_ts"),
+            (orphan_late, "ambient_temp_by_ts"),
+            (orphan_late, "hot_spot_temp_by_ts"),
+            (orphan_late, "voltage_phasors_by_ts"),
+        ]
+        actual_pairs = [(i.timestamp, i.field_name) for i in unmatched]
+        self.assertEqual(actual_pairs, expected_pairs)
+        self.assertEqual(len(actual_pairs), len(set(actual_pairs)))
+        self.assertTrue(all(i.severity == IssueSeverity.INFO for i in unmatched))
+
 
 if __name__ == "__main__":
     unittest.main()

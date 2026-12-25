@@ -38,7 +38,7 @@ from scientific.features.loading import (
     calculate_batch_loading,
     calculate_record_loading,
 )
-from scientific.imbalance.contracts import PhaseImbalanceInput
+from scientific.imbalance.contracts import PhaseImbalanceInput, ThreePhaseQuantity
 from scientific.imbalance.engine import PhaseImbalanceEngine
 from scientific.ingestion.contracts import RawTelemetryBatch
 from scientific.ingestion.parser import parse_raw_telemetry_batch_with_issues
@@ -302,6 +302,191 @@ def _find_duplicate_timestamps(validated_batch: ValidatedTelemetryBatch) -> Set[
     return {ts for ts, count in counts.items() if count > 1}
 
 
+def _validate_sidecar_temperature(
+    raw_value: Any,
+    field_name: str,
+    ts: datetime,
+    issues: List[ProcessingIssue],
+) -> Optional[float]:
+    """
+    Explicitly validates a scalar temperature sidecar value.
+    Rejects bool, NaN, +/-Infinity, strings, overflowing integers, and other
+    non-numeric objects with a structured WARNING and returns None.
+    """
+    if raw_value is None:
+        return None
+    if not is_finite_real(raw_value):
+        if isinstance(raw_value, bool):
+            reason = f"boolean value {raw_value!r} is not a valid temperature"
+        elif isinstance(raw_value, float):
+            reason = f"non-finite float value {raw_value!r} is not a valid temperature"
+        elif isinstance(raw_value, int):
+            reason = "integer value overflows finite float range"
+        else:
+            reason = f"unsupported {type(raw_value).__name__} value {raw_value!r}"
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.WARNING,
+                code="WARN_INVALID_SIDECAR_TEMPERATURE",
+                message=(
+                    f"Rejected invalid scalar in {field_name} at {ts.isoformat()}: {reason}. "
+                    f"Passing None without fabricating a temperature."
+                ),
+                field_name=field_name,
+                timestamp=ts,
+            )
+        )
+        return None
+    return float(raw_value)
+
+
+def _validate_phasor_sidecar_timestamp(
+    tp: Any,
+    expected_ts: datetime,
+    field_name: str,
+) -> Optional[ProcessingIssue]:
+    """
+    Verifies that a ThreePhaseQuantity sidecar matches expected_ts strictly UTC
+    across the container timestamp and every phase magnitude and angle measurement.
+    """
+    if not isinstance(tp, ThreePhaseQuantity):
+        return ProcessingIssue(
+            stage=STAGE_NAME,
+            severity=IssueSeverity.CRITICAL,
+            code="ERR_SIDECAR_TIMESTAMP_MISMATCH",
+            message=(
+                f"Sidecar {field_name} at {expected_ts.isoformat()} must be a "
+                f"ThreePhaseQuantity, got {type(tp).__name__}."
+            ),
+            field_name=field_name,
+            timestamp=expected_ts,
+        )
+
+    def _mismatch(label: str, actual_ts: Any) -> ProcessingIssue:
+        actual_repr = actual_ts.isoformat() if isinstance(actual_ts, datetime) else repr(actual_ts)
+        return ProcessingIssue(
+            stage=STAGE_NAME,
+            severity=IssueSeverity.CRITICAL,
+            code="ERR_SIDECAR_TIMESTAMP_MISMATCH",
+            message=(
+                f"Sidecar {field_name} {label} timestamp ({actual_repr}) does not match "
+                f"expected strict-UTC record timestamp ({expected_ts.isoformat()}). "
+                f"Sidecar rejected to prevent cross-timestamp contamination."
+            ),
+            field_name=field_name,
+            timestamp=expected_ts,
+        )
+
+    if tp.timestamp is None:
+        return _mismatch("container", None)
+    try:
+        _validate_strict_utc_timestamp(tp.timestamp, f"{field_name}.timestamp")
+    except ValueError:
+        return _mismatch("container", tp.timestamp)
+    if tp.timestamp != expected_ts:
+        return _mismatch("container", tp.timestamp)
+
+    phases = [
+        ("phase_a", tp.phase_a),
+        ("phase_b", tp.phase_b),
+        ("phase_c", tp.phase_c),
+    ]
+    if tp.neutral is not None:
+        phases.append(("neutral", tp.neutral))
+
+    for p_label, pq in phases:
+        mag_ts = pq.magnitude.timestamp if pq.magnitude is not None else None
+        if mag_ts is None:
+            return _mismatch(f"{p_label}.magnitude", None)
+        try:
+            _validate_strict_utc_timestamp(mag_ts, f"{field_name}.{p_label}.magnitude.timestamp")
+        except ValueError:
+            return _mismatch(f"{p_label}.magnitude", mag_ts)
+        if mag_ts != expected_ts:
+            return _mismatch(f"{p_label}.magnitude", mag_ts)
+
+        if pq.angle_deg is not None:
+            ang_ts = pq.angle_deg.timestamp
+            try:
+                _validate_strict_utc_timestamp(ang_ts, f"{field_name}.{p_label}.angle_deg.timestamp")
+            except ValueError:
+                return _mismatch(f"{p_label}.angle_deg", ang_ts)
+            if ang_ts != expected_ts:
+                return _mismatch(f"{p_label}.angle_deg", ang_ts)
+
+    return None
+
+
+def _imbalance_has_computed_metric(result: PhaseImbalanceResult) -> bool:
+    """True iff PhaseImbalanceResult produced at least one non-null computed metric."""
+    return result.is_computed and any(
+        val is not None
+        for val in (
+            result.voltage_magnitude_imbalance,
+            result.current_magnitude_imbalance,
+            result.voltage_symmetrical_components,
+            result.current_symmetrical_components,
+            result.voltage_unbalance_factor_vuf,
+            result.phase_voltage_unbalance_rate_pvur,
+            result.current_unbalance_factor_cuf,
+            result.neutral_current_a,
+            result.derating_factor_pu,
+        )
+    )
+
+
+def _resolve_stage_status(
+    computed_count: int,
+    total_count: int,
+    has_critical_issue: bool,
+) -> str:
+    """
+    Consistent stage-status classifier:
+    - FAILED_CLOSED: zero usable computed results.
+    - PARTIAL: at least one usable result, but missing records or critical stage issues.
+    - COMPLETED: all applicable records computed without critical stage issues.
+    """
+    if computed_count <= 0:
+        return "FAILED_CLOSED"
+    if computed_count < total_count or has_critical_issue:
+        return "PARTIAL"
+    return "COMPLETED"
+
+
+def _emit_unmatched_sidecar_diagnostics(
+    batch_timestamps: Set[datetime],
+    sidecar_maps: List[Tuple[str, Optional[Dict[datetime, Any]]]],
+    issues: List[ProcessingIssue],
+) -> None:
+    """
+    Emits deterministic, deduplicated INFO diagnostics sorted by (UTC timestamp, field_name)
+    for sidecar timestamps that do not correspond to any record in the validated batch.
+    """
+    unmatched: Set[Tuple[datetime, str]] = set()
+    for field_name, mapping in sidecar_maps:
+        if not mapping:
+            continue
+        for ts in mapping:
+            if ts not in batch_timestamps:
+                unmatched.add((ts, field_name))
+
+    for ts, field_name in sorted(unmatched, key=lambda item: (item[0], item[1])):
+        issues.append(
+            ProcessingIssue(
+                stage=STAGE_NAME,
+                severity=IssueSeverity.INFO,
+                code="INFO_UNMATCHED_SIDECAR_TIMESTAMP",
+                message=(
+                    f"Sidecar {field_name} contains timestamp {ts.isoformat()} "
+                    f"with no matching telemetry record in the batch. Entry ignored."
+                ),
+                field_name=field_name,
+                timestamp=ts,
+            )
+        )
+
+
 def _extract_thermal_series(
     validated_batch: ValidatedTelemetryBatch,
     config: ScientificPipelineConfig,
@@ -311,6 +496,7 @@ def _extract_thermal_series(
     List[Optional[float]],
     Optional[List[Optional[float]]],
     Optional[List[Optional[float]]],
+    bool,
 ]:
     """
     Extracts ambient, optional top-oil, and optional hot-spot series aligned by
@@ -320,6 +506,7 @@ def _extract_thermal_series(
     Only ambient_temp measurements with quality == GOOD (and non-UNKNOWN evidence,
     exact unit 'degC', finite non-bool value) enter the float-only thermal series.
     SUSPECT and unusable measurements are excluded as None and reported explicitly.
+    Sidecar scalar values are explicitly validated (rejecting bool, NaN, Inf, strings).
     """
     thermal_cfg = config.thermal_config
     assert thermal_cfg is not None
@@ -331,6 +518,7 @@ def _extract_thermal_series(
     ambient_series: List[Optional[float]] = []
     top_oil_series: Optional[List[Optional[float]]] = [] if oil_sidecar is not None else None
     hot_spot_series: Optional[List[Optional[float]]] = [] if hs_sidecar is not None else None
+    has_thermal_sidecar_critical = False
 
     for rec in validated_batch.records:
         ts = rec.timestamp
@@ -340,6 +528,7 @@ def _extract_thermal_series(
         if amb_sidecar is not None and ts in amb_sidecar:
             if is_ambiguous_ts:
                 ambient_series.append(None)
+                has_thermal_sidecar_critical = True
                 issues.append(
                     ProcessingIssue(
                         stage=STAGE_NAME,
@@ -354,7 +543,9 @@ def _extract_thermal_series(
                     )
                 )
             else:
-                ambient_series.append(amb_sidecar[ts])
+                ambient_series.append(
+                    _validate_sidecar_temperature(amb_sidecar[ts], "ambient_temp_by_ts", ts, issues)
+                )
         else:
             amb_meas = rec.ambient_temp
             if amb_meas is None or amb_meas.quality == MeasurementQuality.MISSING:
@@ -385,45 +576,57 @@ def _extract_thermal_series(
 
         # Optional measured top-oil sidecar
         if top_oil_series is not None and oil_sidecar is not None:
-            if ts in oil_sidecar and is_ambiguous_ts:
-                top_oil_series.append(None)
-                issues.append(
-                    ProcessingIssue(
-                        stage=STAGE_NAME,
-                        severity=IssueSeverity.CRITICAL,
-                        code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
-                        message=(
-                            f"Cannot align top_oil_temp_by_ts sidecar at duplicate timestamp "
-                            f"{ts.isoformat()}."
-                        ),
-                        field_name="top_oil_temp_by_ts",
-                        timestamp=ts,
+            if ts in oil_sidecar:
+                if is_ambiguous_ts:
+                    top_oil_series.append(None)
+                    has_thermal_sidecar_critical = True
+                    issues.append(
+                        ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.CRITICAL,
+                            code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
+                            message=(
+                                f"Cannot align top_oil_temp_by_ts sidecar at duplicate timestamp "
+                                f"{ts.isoformat()}."
+                            ),
+                            field_name="top_oil_temp_by_ts",
+                            timestamp=ts,
+                        )
                     )
-                )
+                else:
+                    top_oil_series.append(
+                        _validate_sidecar_temperature(oil_sidecar[ts], "top_oil_temp_by_ts", ts, issues)
+                    )
             else:
-                top_oil_series.append(oil_sidecar.get(ts))
+                top_oil_series.append(None)
 
         # Optional measured hot-spot sidecar
         if hot_spot_series is not None and hs_sidecar is not None:
-            if ts in hs_sidecar and is_ambiguous_ts:
-                hot_spot_series.append(None)
-                issues.append(
-                    ProcessingIssue(
-                        stage=STAGE_NAME,
-                        severity=IssueSeverity.CRITICAL,
-                        code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
-                        message=(
-                            f"Cannot align hot_spot_temp_by_ts sidecar at duplicate timestamp "
-                            f"{ts.isoformat()}."
-                        ),
-                        field_name="hot_spot_temp_by_ts",
-                        timestamp=ts,
+            if ts in hs_sidecar:
+                if is_ambiguous_ts:
+                    hot_spot_series.append(None)
+                    has_thermal_sidecar_critical = True
+                    issues.append(
+                        ProcessingIssue(
+                            stage=STAGE_NAME,
+                            severity=IssueSeverity.CRITICAL,
+                            code="ERR_AMBIGUOUS_SIDECAR_TIMESTAMP",
+                            message=(
+                                f"Cannot align hot_spot_temp_by_ts sidecar at duplicate timestamp "
+                                f"{ts.isoformat()}."
+                            ),
+                            field_name="hot_spot_temp_by_ts",
+                            timestamp=ts,
+                        )
                     )
-                )
+                else:
+                    hot_spot_series.append(
+                        _validate_sidecar_temperature(hs_sidecar[ts], "hot_spot_temp_by_ts", ts, issues)
+                    )
             else:
-                hot_spot_series.append(hs_sidecar.get(ts))
+                hot_spot_series.append(None)
 
-    return ambient_series, top_oil_series, hot_spot_series
+    return ambient_series, top_oil_series, hot_spot_series, has_thermal_sidecar_critical
 
 
 def _fail_closed_result(
@@ -460,6 +663,7 @@ def _fail_closed_result(
         validation_summary=validation_summary,
         issues=issues,
         stage_status=stage_status,
+        config_digest=config_digest,
     )
 
 
@@ -660,6 +864,45 @@ def run_scientific_pipeline(
     window_start = validated_batch.records[0].timestamp
     window_end = validated_batch.records[-1].timestamp
     duplicate_timestamps = _find_duplicate_timestamps(validated_batch)
+    batch_timestamps = {rec.timestamp for rec in validated_batch.records}
+
+    # Emit deterministic INFO diagnostics for unmatched sidecar timestamps
+    _emit_unmatched_sidecar_diagnostics(
+        batch_timestamps=batch_timestamps,
+        sidecar_maps=[
+            (
+                "voltage_phasors_by_ts",
+                config.imbalance_config.voltage_phasors_by_ts
+                if config.imbalance_config is not None
+                else None,
+            ),
+            (
+                "current_phasors_by_ts",
+                config.imbalance_config.current_phasors_by_ts
+                if config.imbalance_config is not None
+                else None,
+            ),
+            (
+                "ambient_temp_by_ts",
+                config.thermal_config.ambient_temp_by_ts
+                if config.thermal_config is not None
+                else None,
+            ),
+            (
+                "top_oil_temp_by_ts",
+                config.thermal_config.top_oil_temp_by_ts
+                if config.thermal_config is not None
+                else None,
+            ),
+            (
+                "hot_spot_temp_by_ts",
+                config.thermal_config.hot_spot_temp_by_ts
+                if config.thermal_config is not None
+                else None,
+            ),
+        ],
+        issues=issues,
+    )
 
     # 4. Deterministic Electrical Calculations (Step 3)
     feature_engine = ElectricalCalculationEngine(asset_spec=config.asset_spec)
@@ -688,6 +931,7 @@ def run_scientific_pipeline(
             validation_summary=validated_batch.validation_summary,
             issues=issues,
             stage_status=stage_status,
+            config_digest=config_digest,
         )
     stage_status["features"] = "COMPLETED"
 
@@ -707,6 +951,7 @@ def run_scientific_pipeline(
             )
         )
     else:
+        loading_has_critical = False
         for rec, feat in zip(validated_batch.records, features_list):
             rec_load, rec_load_issues = calculate_record_loading(
                 apparent_power=feat.apparent_power_kva,
@@ -714,6 +959,8 @@ def run_scientific_pipeline(
                 timestamp=rec.timestamp,
             )
             issues.extend(rec_load_issues)
+            if any(i.severity == IssueSeverity.CRITICAL for i in rec_load_issues):
+                loading_has_critical = True
             if rec_load is not None:
                 record_loadings.append(rec_load)
             else:
@@ -736,7 +983,16 @@ def run_scientific_pipeline(
             max_gap_seconds=config.max_gap_seconds,
         )
         issues.extend(batch_load_issues)
-        stage_status["loading"] = "COMPLETED" if batch_loading.is_computed else "FAILED_CLOSED"
+        if any(i.severity == IssueSeverity.CRITICAL for i in batch_load_issues):
+            loading_has_critical = True
+        rec_loading_computed = sum(1 for r in record_loadings if r.is_computed)
+        batch_ok = batch_loading is not None and batch_loading.is_computed
+        if rec_loading_computed == 0 and not batch_ok:
+            stage_status["loading"] = "FAILED_CLOSED"
+        elif rec_loading_computed < len(record_loadings) or not batch_ok or loading_has_critical:
+            stage_status["loading"] = "PARTIAL"
+        else:
+            stage_status["loading"] = "COMPLETED"
 
     # 6. Phase Imbalance & Symmetrical Components (Step 6)
     phase_imbalances: List[PhaseImbalanceResult] = []
@@ -759,6 +1015,7 @@ def run_scientific_pipeline(
         derating_cfg = imb_cfg.derating_config if imb_cfg is not None else None
 
         imbalance_inputs: List[PhaseImbalanceInput] = []
+        imb_sidecar_critical = False
         for idx, (rec, feat) in enumerate(zip(validated_batch.records, features_list)):
             ts = rec.timestamp
             is_ambiguous_ts = ts in duplicate_timestamps
@@ -766,6 +1023,7 @@ def run_scientific_pipeline(
             v_tp = None
             if v_map is not None and ts in v_map:
                 if is_ambiguous_ts:
+                    imb_sidecar_critical = True
                     issues.append(
                         ProcessingIssue(
                             stage=STAGE_NAME,
@@ -780,11 +1038,19 @@ def run_scientific_pipeline(
                         )
                     )
                 else:
-                    v_tp = v_map[ts]
+                    v_ts_issue = _validate_phasor_sidecar_timestamp(
+                        v_map[ts], ts, "voltage_phasors_by_ts"
+                    )
+                    if v_ts_issue is not None:
+                        imb_sidecar_critical = True
+                        issues.append(v_ts_issue)
+                    else:
+                        v_tp = v_map[ts]
 
             i_tp = None
             if i_map is not None and ts in i_map:
                 if is_ambiguous_ts:
+                    imb_sidecar_critical = True
                     issues.append(
                         ProcessingIssue(
                             stage=STAGE_NAME,
@@ -799,7 +1065,14 @@ def run_scientific_pipeline(
                         )
                     )
                 else:
-                    i_tp = i_map[ts]
+                    i_ts_issue = _validate_phasor_sidecar_timestamp(
+                        i_map[ts], ts, "current_phasors_by_ts"
+                    )
+                    if i_ts_issue is not None:
+                        imb_sidecar_critical = True
+                        issues.append(i_ts_issue)
+                    else:
+                        i_tp = i_map[ts]
 
             rec_loading_for_imb = record_loadings[idx] if idx < len(record_loadings) else None
             imbalance_inputs.append(
@@ -820,8 +1093,14 @@ def run_scientific_pipeline(
         )
         phase_imbalances, imb_issues = imbalance_engine.compute_batch_imbalance(imbalance_inputs)
         issues.extend(imb_issues)
-        stage_status["phase_imbalance"] = (
-            "COMPLETED" if any(r.is_computed for r in phase_imbalances) else "FAILED_CLOSED"
+        imb_computed = sum(1 for r in phase_imbalances if _imbalance_has_computed_metric(r))
+        imb_has_critical = imb_sidecar_critical or any(
+            i.severity == IssueSeverity.CRITICAL for i in imb_issues
+        )
+        stage_status["phase_imbalance"] = _resolve_stage_status(
+            computed_count=imb_computed,
+            total_count=len(imbalance_inputs),
+            has_critical_issue=imb_has_critical,
         )
 
     # 7. Thermal & Insulation-Aging Analysis (Step 5)
@@ -854,7 +1133,7 @@ def run_scientific_pipeline(
             )
         )
     else:
-        amb_series, oil_series, hs_series = _extract_thermal_series(
+        amb_series, oil_series, hs_series, th_sidecar_critical = _extract_thermal_series(
             validated_batch=validated_batch,
             config=config,
             duplicate_timestamps=duplicate_timestamps,
@@ -876,8 +1155,14 @@ def run_scientific_pipeline(
         )
         thermal_states, thermal_issues = ThermalCalculationEngine().analyze_batch(thermal_input)
         issues.extend(thermal_issues)
-        stage_status["thermal"] = (
-            "COMPLETED" if any(s.is_computed for s in thermal_states) else "FAILED_CLOSED"
+        th_computed = sum(1 for s in thermal_states if s.is_computed)
+        th_has_critical = th_sidecar_critical or any(
+            i.severity == IssueSeverity.CRITICAL for i in thermal_issues
+        )
+        stage_status["thermal"] = _resolve_stage_status(
+            computed_count=th_computed,
+            total_count=len(thermal_states),
+            has_critical_issue=th_has_critical,
         )
 
     # 8. Provenance, Evidence Tally & Deterministic Assembly
@@ -918,4 +1203,5 @@ def run_scientific_pipeline(
         thermal_states=thermal_states,
         issues=issues,
         stage_status=stage_status,
+        config_digest=config_digest,
     )
