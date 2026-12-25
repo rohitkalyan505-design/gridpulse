@@ -1179,6 +1179,46 @@ class TestStage352LosslessSerialization(unittest.TestCase):
         self.assertIsNone(c1["quality"])
         self.assertIsNone(c1["evidence"])
 
+    def test_stage41_scientific_run_result_enforces_strict_utc(self):
+        utc_ts = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+        ist = timezone(timedelta(hours=5, minutes=30))
+        ist_ts = datetime(2026, 12, 25, 15, 30, 0, tzinfo=ist)
+        naive_ts = datetime(2026, 12, 25, 10, 0, 0)
+        prov = ProvenanceMetadata(
+            pipeline_version="0.2.0-step1",
+            execution_timestamp=utc_ts,
+            telemetry_digest="0" * 64,
+            asset_id=self.asset_id,
+        )
+        ok = ScientificRunResult(
+            run_id="run-utc-ok",
+            asset_id=self.asset_id,
+            time_window_start=utc_ts,
+            time_window_end=utc_ts,
+            pipeline_version="0.2.0-step1",
+            provenance=prov,
+            validation_summary=ValidationSummary(0, 0, 0, 0, 0, 0),
+        )
+        self.assertEqual(ok.time_window_start, utc_ts)
+        for bad_start, bad_end in (
+            (naive_ts, utc_ts),
+            (utc_ts, naive_ts),
+            (ist_ts, utc_ts),
+            (utc_ts, ist_ts),
+            ("2026-12-25T10:00:00Z", utc_ts),
+            (utc_ts, None),
+        ):
+            with self.assertRaises(ValueError, msg=f"start={bad_start!r}, end={bad_end!r}"):
+                ScientificRunResult(
+                    run_id="run-utc-bad",
+                    asset_id=self.asset_id,
+                    time_window_start=bad_start,  # type: ignore[arg-type]
+                    time_window_end=bad_end,  # type: ignore[arg-type]
+                    pipeline_version="0.2.0-step1",
+                    provenance=prov,
+                    validation_summary=ValidationSummary(0, 0, 0, 0, 0, 0),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

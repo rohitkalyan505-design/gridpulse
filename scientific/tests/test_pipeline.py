@@ -1105,6 +1105,169 @@ class TestDeterministicScientificPipeline(unittest.TestCase):
         self.assertEqual(len(actual_pairs), len(set(actual_pairs)))
         self.assertTrue(all(i.severity == IssueSeverity.INFO for i in unmatched))
 
+    # 24. Stage 4.1: Compact operational serialization parity, accounting, strict JSON, and determinism
+    def test_24_compact_serialization_parity_accounting_and_strict_json(self) -> None:
+        from scientific.contracts.issues import ProcessingIssue
+        from scientific.pipeline.contracts import (
+            COMPACT_SCHEMA_VERSION,
+            COMPACT_SERIALIZATION_MODE,
+        )
+
+        cfg = self._base_config(
+            asset_spec=self.spec,
+            with_thermal=True,
+            with_phasors=True,
+            oil_map={self.t0: 75.0, self.t1: 72.0},
+            hs_map={self.t0: 95.0, self.t1: 90.0},
+        )
+        res = run_scientific_pipeline(self._valid_payload(), cfg)
+        full = res.to_dict()
+        compact = res.to_compact_dict()
+
+        # Schema headers & audit ref contract
+        self.assertEqual(compact["schema_version"], COMPACT_SCHEMA_VERSION)
+        self.assertEqual(compact["schema_version"], "gridpulse.pipeline.compact.v1")
+        self.assertEqual(compact["mode"], COMPACT_SERIALIZATION_MODE)
+        self.assertEqual(compact["mode"], "COMPACT_OPERATIONAL")
+        self.assertIsNone(compact["audit_artifact_ref"])
+        self.assertEqual(compact["run_id"], full["run_id"])
+        self.assertEqual(compact["asset_id"], full["asset_id"])
+        self.assertEqual(compact["telemetry_digest"], full["provenance"]["telemetry_digest"])
+        self.assertEqual(compact["config_digest"], full["config_digest"])
+        self.assertEqual(compact["stage_status"], full["stage_status"])
+        self.assertEqual(compact["validation_summary"], full["validation_summary"])
+        self.assertEqual(compact["evidence_tally"], full["provenance"]["evidence_tally"])
+        self.assertEqual(compact["record_count"], 2)
+        self.assertIn("per_record.calculation_provenance", compact["omissions"])
+
+        # Numerical, unit, quality, and evidence parity (readable dict objects, never positional lists)
+        for idx in range(2):
+            crec = compact["records"][idx]
+            self.assertEqual(crec["electrical"]["apparent_power_kva"], {
+                "value": full["electrical_features"][idx]["apparent_power_kva"]["value"],
+                "unit": full["electrical_features"][idx]["apparent_power_kva"]["unit"],
+                "quality": full["electrical_features"][idx]["apparent_power_kva"]["quality"],
+                "evidence": full["electrical_features"][idx]["apparent_power_kva"]["evidence"],
+            })
+            self.assertEqual(crec["loading"]["loading_ratio_pu"], {
+                "value": full["record_loadings"][idx]["loading_ratio_pu"]["value"],
+                "unit": full["record_loadings"][idx]["loading_ratio_pu"]["unit"],
+                "quality": full["record_loadings"][idx]["loading_ratio_pu"]["quality"],
+                "evidence": full["record_loadings"][idx]["loading_ratio_pu"]["evidence"],
+            })
+            self.assertEqual(crec["thermal"]["top_oil_temp_c"], {
+                "value": full["thermal_states"][idx]["top_oil_temp_c"]["value"],
+                "unit": full["thermal_states"][idx]["top_oil_temp_c"]["unit"],
+                "quality": full["thermal_states"][idx]["top_oil_temp_c"]["quality"],
+                "evidence": full["thermal_states"][idx]["top_oil_temp_c"]["evidence"],
+            })
+            self.assertEqual(crec["imbalance"]["vuf"], {
+                "value": full["phase_imbalances"][idx]["voltage_unbalance_factor_vuf"]["value"],
+                "unit": full["phase_imbalances"][idx]["voltage_unbalance_factor_vuf"]["unit"],
+                "quality": full["phase_imbalances"][idx]["voltage_unbalance_factor_vuf"]["quality"],
+                "evidence": full["phase_imbalances"][idx]["voltage_unbalance_factor_vuf"]["evidence"],
+            })
+
+        # Exact deterministic JSON serialization
+        c_json_1 = json.dumps(compact, sort_keys=True, allow_nan=False)
+        c_json_2 = json.dumps(res.to_compact_dict(), sort_keys=True, allow_nan=False)
+        self.assertEqual(c_json_1, c_json_2)
+        _assert_exact_builtin_str_keys(compact)
+
+        # Synthetic mixed-issue & non-finite verification (CRITICAL preserved, WARNING/INFO grouped with null timestamps)
+        m_nan = Measurement(0.0, "degC", EvidenceClassification.INFERRED, MeasurementQuality.SUSPECT, self.t0)
+        object.__setattr__(m_nan, "value", float("nan"))
+        m_inf = Measurement(0.0, "hours", EvidenceClassification.MODELED, MeasurementQuality.BAD, self.t1)
+        object.__setattr__(m_inf, "value", float("inf"))
+        from scientific.contracts.results import ThermalStateResult
+
+        synthetic = ScientificPipelineResult(
+            run_id="run-compact-edge",
+            asset_id=self.asset_id,
+            time_window_start=self.t0,
+            time_window_end=self.t1,
+            pipeline_version="0.2.0-step1",
+            provenance=res.provenance,
+            validation_summary=res.validation_summary,
+            thermal_states=[
+                ThermalStateResult(is_computed=False, top_oil_temp_c=m_nan, cumulative_aging_hours=m_inf, timestamp=self.t0)
+            ],
+            issues=[
+                ProcessingIssue("stage_a", IssueSeverity.CRITICAL, "ERR_CRIT_1", "c1", "f1", self.t0),
+                ProcessingIssue("stage_a", IssueSeverity.CRITICAL, "ERR_CRIT_2", "c2", "f2", None),
+                ProcessingIssue("stage_b", IssueSeverity.WARNING, "WARN_DUP", "w1", "f", self.t0),
+                ProcessingIssue("stage_b", IssueSeverity.WARNING, "WARN_DUP", "w2", "f", self.t1),
+                ProcessingIssue("stage_b", IssueSeverity.WARNING, "WARN_DUP", "w3", "f", None),
+                ProcessingIssue("stage_c", IssueSeverity.INFO, "INFO_X", "i1", "f", None),
+            ],
+            stage_status={"thermal": "FAILED_CLOSED"},
+            config_digest=res.config_digest,
+        )
+        cs = synthetic.to_compact_dict()
+        # Strict JSON passes even with NaN/Inf tagged
+        json.dumps(cs, allow_nan=False)
+        _assert_exact_builtin_str_keys(cs)
+        self.assertEqual(cs["records"][0]["thermal"]["top_oil_temp_c"], {
+            "value": {"$number": "NaN"},
+            "unit": "degC",
+            "quality": "SUSPECT",
+            "evidence": "INFERRED",
+        })
+        self.assertEqual(cs["records"][0]["thermal"]["cumulative_aging_hours"], {
+            "value": {"$number": "Infinity"},
+            "unit": "hours",
+            "quality": "BAD",
+            "evidence": "MODELED",
+        })
+        # Exact issue accounting
+        self.assertEqual(cs["issue_counts"], {"total": 6, "critical": 2, "warning": 3, "info": 1, "other": 0})
+        self.assertEqual([i["code"] for i in cs["critical_issues"]], ["ERR_CRIT_1", "ERR_CRIT_2"])
+        self.assertEqual(len(cs["issue_summary"]), 2)
+        warn_grp = next(g for g in cs["issue_summary"] if g["code"] == "WARN_DUP")
+        self.assertEqual(warn_grp["count"], 3)
+        self.assertEqual(warn_grp["timestamped_count"], 2)
+        self.assertEqual(warn_grp["missing_timestamp_count"], 1)
+        self.assertEqual(warn_grp["first_timestamp"], self.t0.isoformat())
+        self.assertEqual(warn_grp["last_timestamp"], self.t1.isoformat())
+        info_grp = next(g for g in cs["issue_summary"] if g["code"] == "INFO_X")
+        self.assertEqual(info_grp["missing_timestamp_count"], 1)
+        self.assertIsNone(info_grp["first_timestamp"])
+        self.assertIsNone(info_grp["last_timestamp"])
+
+        # Empty / failed pipeline compact serialization
+        empty_res = run_scientific_pipeline(
+            {"asset_id": "", "nominal_interval_seconds": 900, "records": []},
+            cfg,
+        )
+        ec = empty_res.to_compact_dict()
+        self.assertEqual(ec["record_count"], 0)
+        self.assertEqual(ec["records"], [])
+        self.assertIsNone(ec["audit_artifact_ref"])
+        self.assertEqual(ec["config_digest"], empty_res.config_digest)
+        self.assertGreaterEqual(ec["issue_counts"]["critical"], 1)
+        json.dumps(ec, allow_nan=False)
+
+        # Partial batch compact serialization preserves MISSING loading and UNKNOWN evidence
+        pl_part = {
+            "asset_id": self.asset_id,
+            "nominal_interval_seconds": 900,
+            "records": [
+                {"timestamp": self.t0.isoformat(), "readings": _make_readings(p=None, q=None, s=None)},
+                {"timestamp": self.t1.isoformat(), "readings": _make_readings(p=300.0, q=400.0)},
+            ],
+        }
+        part_c = run_scientific_pipeline(pl_part, cfg).to_compact_dict()
+        self.assertEqual(part_c["stage_status"]["loading"], "PARTIAL")
+        self.assertEqual(part_c["records"][0]["loading"]["loading_ratio_pu"]["quality"], "MISSING")
+        self.assertEqual(part_c["records"][0]["loading"]["loading_ratio_pu"]["evidence"], "UNKNOWN")
+        self.assertIsNone(part_c["records"][0]["loading"]["loading_ratio_pu"]["value"])
+        self.assertAlmostEqual(part_c["records"][1]["loading"]["loading_ratio_pu"]["value"], 1.0)
+        # Compact output strictly smaller than full output for real batches
+        self.assertLess(
+            len(json.dumps(part_c, allow_nan=False)),
+            len(json.dumps(run_scientific_pipeline(pl_part, cfg).to_dict(), allow_nan=False)),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ from scientific.contracts.enums import (
     PhaseSequence,
     PhasorAngleConvention,
 )
-from scientific.contracts.measurement import Measurement
+from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
 from scientific.contracts.results import (
     ElectricalFeaturesResult,
     TransformerLoadingResult,
@@ -224,9 +224,12 @@ class ThreePhaseQuantity:
         if self.neutral is not None and self.neutral.phase != PhaseIdentification.NEUTRAL:
             raise ValueError(f"neutral must have identity NEUTRAL, got {self.neutral.phase}.")
 
-        ts = self.timestamp or self.phase_a.timestamp
-        if ts.tzinfo is None:
-            raise ValueError("ThreePhaseQuantity timestamp must be timezone-aware (strictly UTC).")
+        if self.timestamp is not None:
+            _validate_strict_utc_timestamp(self.timestamp, "ThreePhaseQuantity timestamp")
+        else:
+            _validate_strict_utc_timestamp(
+                self.phase_a.timestamp, "ThreePhaseQuantity phase_a fallback timestamp"
+            )
 
     @property
     def has_complex_phasors(self) -> bool:

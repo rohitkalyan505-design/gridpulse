@@ -37,7 +37,7 @@ from scientific.contracts.enums import (
     ThermalModelStandard,
 )
 from scientific.contracts.issues import ProcessingIssue
-from scientific.contracts.measurement import Measurement
+from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
 from scientific.contracts.provenance import ProvenanceMetadata
 
 
@@ -433,8 +433,8 @@ class ScientificRunResult:
             object.__setattr__(self, "run_id", str(uuid.uuid4()))
         if not self.asset_id or not self.asset_id.strip():
             raise ValueError("asset_id must be a non-empty string.")
-        if self.time_window_start.tzinfo is None or self.time_window_end.tzinfo is None:
-            raise ValueError("time_window timestamps must be timezone-aware (strictly UTC).")
+        _validate_strict_utc_timestamp(self.time_window_start, "time_window_start")
+        _validate_strict_utc_timestamp(self.time_window_end, "time_window_end")
         if self.time_window_end < self.time_window_start:
             raise ValueError("time_window_end cannot precede time_window_start.")
 

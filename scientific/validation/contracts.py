@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 from scientific.contracts.enums import EvidenceClassification, MeasurementQuality
-from scientific.contracts.measurement import Measurement
+from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
 from scientific.contracts.results import ValidationSummary
 
 
@@ -66,8 +66,7 @@ class ValidatedTelemetryRecord:
     def __post_init__(self) -> None:
         if not self.asset_id or not self.asset_id.strip():
             raise ValueError("asset_id must be non-empty.")
-        if self.timestamp.tzinfo is None:
-            raise ValueError("timestamp must be timezone-aware (strictly UTC).")
+        _validate_strict_utc_timestamp(self.timestamp, "ValidatedTelemetryRecord timestamp")
 
 
 @dataclass(frozen=True)

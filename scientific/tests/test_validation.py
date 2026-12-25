@@ -1155,6 +1155,33 @@ class TestStage32IngestionParserHardening(unittest.TestCase):
                 msg=f"unit={bad_unit!r}",
             )
 
+    def test_stage41_validated_telemetry_record_enforces_strict_utc(self):
+        from scientific.contracts.measurement import Measurement
+        from scientific.validation.contracts import ValidatedTelemetryRecord
+
+        utc_ts = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+        m = Measurement(230.0, "V", EvidenceClassification.MEASURED, MeasurementQuality.GOOD, utc_ts)
+        # Valid UTC passes
+        rec_ok = ValidatedTelemetryRecord(
+            asset_id="TX-01",
+            timestamp=utc_ts,
+            voltage_a=m, voltage_b=m, voltage_c=m,
+            current_a=m, current_b=m, current_c=m,
+            frequency=m,
+        )
+        self.assertEqual(rec_ok.timestamp, utc_ts)
+        # Naive, non-UTC (+05:30), and non-datetime rejected
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        for bad_ts in (datetime(2026, 12, 25, 10, 0, 0), datetime(2026, 12, 25, 15, 30, 0, tzinfo=ist_tz), "2026-12-25T10:00:00Z", None):
+            with self.assertRaises(ValueError, msg=f"bad_ts={bad_ts!r}"):
+                ValidatedTelemetryRecord(
+                    asset_id="TX-01",
+                    timestamp=bad_ts,  # type: ignore[arg-type]
+                    voltage_a=m, voltage_b=m, voltage_c=m,
+                    current_a=m, current_b=m, current_c=m,
+                    frequency=m,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

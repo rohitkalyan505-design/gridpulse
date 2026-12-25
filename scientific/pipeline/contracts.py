@@ -6,17 +6,19 @@ orchestration of scientific Steps 1–6 without modifying existing contracts.
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple
 
 from scientific import __version__
 from scientific.contracts.asset import TransformerAssetSpec
 from scientific.contracts.enums import (
     AgingStandardPreference,
     InsulationSystemType,
+    IssueSeverity,
     ThermalModelStandard,
 )
 from scientific.contracts.issues import ProcessingIssue
-from scientific.contracts.measurement import _validate_strict_utc_timestamp
+from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
 from scientific.contracts.provenance import EngineeringAssumption, ProvenanceMetadata
 from scientific.contracts.results import (
     ElectricalFeaturesResult,
@@ -35,6 +37,136 @@ from scientific.thermal.contracts import (
     validate_continuity_tolerance_seconds,
 )
 from scientific.validation.rules import ValidationConfig
+
+
+COMPACT_SCHEMA_VERSION = "gridpulse.pipeline.compact.v1"
+COMPACT_SERIALIZATION_MODE = "COMPACT_OPERATIONAL"
+
+
+def _compact_measurement(m: Optional[Measurement[Any]]) -> Optional[Dict[str, Any]]:
+    """Serializes a Measurement into a readable compact object without metadata duplication."""
+    if m is None:
+        return None
+    return {
+        "value": _to_json_compatible(m.value),
+        "unit": m.unit,
+        "quality": m.quality.value if isinstance(m.quality, Enum) else m.quality,
+        "evidence": m.evidence.value if isinstance(m.evidence, Enum) else m.evidence,
+    }
+
+
+def _extract_record_timestamp(
+    ef: Optional[ElectricalFeaturesResult],
+    rl: Optional[TransformerLoadingResult],
+    pi: Optional[PhaseImbalanceResult],
+    th: Optional[ThermalStateResult],
+) -> Optional[str]:
+    """Extracts the authoritative record timestamp without inventing a fallback."""
+    candidates: List[Optional[datetime]] = []
+    if rl is not None and rl.loading_ratio_pu is not None:
+        candidates.append(rl.loading_ratio_pu.timestamp)
+    if th is not None:
+        candidates.append(th.timestamp)
+    if pi is not None:
+        candidates.append(pi.timestamp)
+    if ef is not None:
+        for meas in (
+            ef.active_power_kw,
+            ef.reactive_power_kvar,
+            ef.apparent_power_kva,
+            ef.v_a_rms,
+            ef.i_a_rms,
+            ef.frequency_hz,
+        ):
+            if meas is not None:
+                candidates.append(meas.timestamp)
+    for ts in candidates:
+        if ts is not None:
+            return ts.isoformat()
+    return None
+
+
+def _summarize_issues(
+    issues: List[ProcessingIssue],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, int]]:
+    """
+    Separates CRITICAL issues (preserved individually in exact order) from
+    WARNING/INFO/other issues (grouped deterministically by stage, code, severity).
+    Tracks exact counts including issues without timestamps.
+    """
+    critical_issues: List[Dict[str, Any]] = []
+    groups: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    counts = {
+        "total": 0,
+        "critical": 0,
+        "warning": 0,
+        "info": 0,
+        "other": 0,
+    }
+
+    for issue in issues:
+        counts["total"] += 1
+        sev_str = issue.severity.value if isinstance(issue.severity, Enum) else str(issue.severity)
+        if issue.severity == IssueSeverity.CRITICAL or sev_str == "CRITICAL":
+            counts["critical"] += 1
+            critical_issues.append(_serialize_issue(issue))
+            continue
+
+        if issue.severity == IssueSeverity.WARNING or sev_str == "WARNING":
+            counts["warning"] += 1
+        elif issue.severity == IssueSeverity.INFO or sev_str == "INFO":
+            counts["info"] += 1
+        else:
+            counts["other"] += 1
+
+        key = (issue.stage, issue.code, sev_str)
+        entry = groups.get(key)
+        if entry is None:
+            entry = {
+                "stage": issue.stage,
+                "code": issue.code,
+                "severity": sev_str,
+                "count": 0,
+                "timestamped_count": 0,
+                "missing_timestamp_count": 0,
+                "first_timestamp": None,
+                "last_timestamp": None,
+                "sample_message": issue.message,
+                "_first_dt": None,
+                "_last_dt": None,
+            }
+            groups[key] = entry
+
+        entry["count"] += 1
+        if issue.timestamp is None:
+            entry["missing_timestamp_count"] += 1
+        else:
+            entry["timestamped_count"] += 1
+            if entry["_first_dt"] is None or issue.timestamp < entry["_first_dt"]:
+                entry["_first_dt"] = issue.timestamp
+                entry["first_timestamp"] = issue.timestamp.isoformat()
+            if entry["_last_dt"] is None or issue.timestamp > entry["_last_dt"]:
+                entry["_last_dt"] = issue.timestamp
+                entry["last_timestamp"] = issue.timestamp.isoformat()
+
+    issue_summary: List[Dict[str, Any]] = []
+    for key in sorted(groups):
+        entry = groups[key]
+        issue_summary.append(
+            {
+                "stage": entry["stage"],
+                "code": entry["code"],
+                "severity": entry["severity"],
+                "count": entry["count"],
+                "timestamped_count": entry["timestamped_count"],
+                "missing_timestamp_count": entry["missing_timestamp_count"],
+                "first_timestamp": entry["first_timestamp"],
+                "last_timestamp": entry["last_timestamp"],
+                "sample_message": entry["sample_message"],
+            }
+        )
+
+    return critical_issues, issue_summary, counts
 
 
 def _validate_optional_strict_utc_keys(
@@ -193,6 +325,202 @@ class ScientificPipelineResult:
             "phase_imbalances": _to_json_compatible(self.phase_imbalances),
             "thermal_states": _to_json_compatible(self.thermal_states),
             "issues": [_serialize_issue(issue) for issue in self.issues],
+        }
+
+    def to_compact_dict(self) -> Dict[str, Any]:
+        """
+        Serializes an explicitly versioned compact operational payload while
+        leaving full-audit to_dict() completely unchanged.
+
+        - Uses readable measurement objects ({value, unit, quality, evidence}).
+        - Preserves every CRITICAL issue individually in execution order.
+        - Deterministically summarizes WARNING/INFO issues with exact counts,
+          first/last timestamps, and missing-timestamp accounting.
+        - Keeps audit_artifact_ref=None until an audit artifact is actually persisted.
+        """
+        critical_issues, issue_summary, issue_counts = _summarize_issues(self.issues)
+
+        n_records = max(
+            len(self.electrical_features),
+            len(self.record_loadings),
+            len(self.phase_imbalances),
+            len(self.thermal_states),
+        )
+        compact_records: List[Dict[str, Any]] = []
+        for idx in range(n_records):
+            ef = self.electrical_features[idx] if idx < len(self.electrical_features) else None
+            rl = self.record_loadings[idx] if idx < len(self.record_loadings) else None
+            pi = self.phase_imbalances[idx] if idx < len(self.phase_imbalances) else None
+            th = self.thermal_states[idx] if idx < len(self.thermal_states) else None
+
+            cmur = (
+                pi.current_magnitude_imbalance.max_deviation_percent
+                if (pi is not None and pi.current_magnitude_imbalance is not None)
+                else None
+            )
+            pvur = (
+                pi.phase_voltage_unbalance_rate_pvur
+                if pi is not None
+                else None
+            )
+            if pvur is None and pi is not None and pi.voltage_magnitude_imbalance is not None:
+                pvur = pi.voltage_magnitude_imbalance.max_deviation_percent
+
+            compact_records.append(
+                {
+                    "index": idx,
+                    "timestamp": _extract_record_timestamp(ef, rl, pi, th),
+                    "electrical": (
+                        {
+                            "is_computed": ef.is_computed,
+                            "v_avg_rms": _compact_measurement(ef.v_avg_rms),
+                            "i_avg_rms": _compact_measurement(ef.i_avg_rms),
+                            "active_power_kw": _compact_measurement(ef.active_power_kw),
+                            "reactive_power_kvar": _compact_measurement(ef.reactive_power_kvar),
+                            "apparent_power_kva": _compact_measurement(ef.apparent_power_kva),
+                            "power_factor": _compact_measurement(ef.power_factor),
+                            "power_factor_calculated": _compact_measurement(ef.power_factor_calculated),
+                            "frequency_hz": _compact_measurement(ef.frequency_hz),
+                        }
+                        if ef is not None
+                        else None
+                    ),
+                    "loading": (
+                        {
+                            "is_computed": rl.is_computed,
+                            "loading_ratio_pu": _compact_measurement(rl.loading_ratio_pu),
+                            "loading_percent": _compact_measurement(rl.loading_percent),
+                            "loading_state": _to_json_compatible(rl.loading_state),
+                            "is_overloaded": rl.is_overloaded,
+                            "is_emergency": rl.is_emergency,
+                        }
+                        if rl is not None
+                        else None
+                    ),
+                    "thermal": (
+                        {
+                            "is_computed": th.is_computed,
+                            "is_continuity_break": th.is_continuity_break,
+                            "is_thermal_quarantined": th.is_thermal_quarantined,
+                            "is_integration_complete": th.is_integration_complete,
+                            "ambient_temp_c": _compact_measurement(th.ambient_temp_c),
+                            "top_oil_temp_c": _compact_measurement(th.top_oil_temp_c),
+                            "hot_spot_temp_c": _compact_measurement(th.hot_spot_temp_c),
+                            "top_oil_rise_k": _compact_measurement(th.top_oil_rise_k),
+                            "hot_spot_rise_k": _compact_measurement(th.hot_spot_rise_k),
+                            "aging_acceleration_factor_faa": _compact_measurement(
+                                th.aging_acceleration_factor_faa
+                            ),
+                            "relative_ageing_rate_v": _compact_measurement(th.relative_ageing_rate_v),
+                            "cumulative_aging_hours": _compact_measurement(th.cumulative_aging_hours),
+                            "loss_of_life_percent": _compact_measurement(th.loss_of_life_percent),
+                        }
+                        if th is not None
+                        else None
+                    ),
+                    "imbalance": (
+                        {
+                            "is_computed": pi.is_computed,
+                            "pvur": _compact_measurement(pvur),
+                            "cmur": _compact_measurement(cmur),
+                            "vuf": _compact_measurement(pi.voltage_unbalance_factor_vuf),
+                            "cuf": _compact_measurement(pi.current_unbalance_factor_cuf),
+                            "neutral_current_a": _compact_measurement(pi.neutral_current_a),
+                            "derating_factor_pu": _compact_measurement(pi.derating_factor_pu),
+                        }
+                        if pi is not None
+                        else None
+                    ),
+                }
+            )
+
+        bl = self.batch_loading
+        compact_batch_loading = (
+            {
+                "is_computed": bl.is_computed,
+                "loading_ratio_pu": _compact_measurement(bl.loading_ratio_pu),
+                "loading_percent": _compact_measurement(bl.loading_percent),
+                "loading_state": _to_json_compatible(bl.loading_state),
+                "total_apparent_power_kva": _compact_measurement(bl.total_apparent_power_kva),
+                "time_weighted_average_loading_pu": _compact_measurement(
+                    bl.time_weighted_average_loading_pu
+                ),
+                "peak_loading_ratio_pu": _compact_measurement(bl.peak_loading_ratio_pu),
+                "peak_loading_timestamp": (
+                    bl.peak_loading_timestamp.isoformat()
+                    if bl.peak_loading_timestamp is not None
+                    else None
+                ),
+                "is_overloaded": bl.is_overloaded,
+                "is_emergency": bl.is_emergency,
+                "total_overload_duration_seconds": _to_json_compatible(
+                    bl.total_overload_duration_seconds
+                ),
+                "overload_cycles_count": len(bl.overload_cycles),
+            }
+            if bl is not None
+            else None
+        )
+
+        prov = self.provenance
+        compact_provenance = (
+            {
+                "pipeline_version": prov.pipeline_version,
+                "execution_timestamp": prov.execution_timestamp.isoformat(),
+                "telemetry_digest": prov.telemetry_digest,
+                "asset_id": prov.asset_id,
+                "evidence_tally": _to_json_compatible(prov.evidence_tally),
+                "standards_referenced_count": len(prov.standards_referenced),
+                "assumptions_applied_count": len(prov.assumptions_applied),
+            }
+            if prov is not None
+            else None
+        )
+
+        return {
+            "schema_version": COMPACT_SCHEMA_VERSION,
+            "mode": COMPACT_SERIALIZATION_MODE,
+            "audit_artifact_ref": None,
+            "run_id": self.run_id,
+            "asset_id": self.asset_id,
+            "time_window_start": (
+                self.time_window_start.isoformat()
+                if self.time_window_start is not None
+                else None
+            ),
+            "time_window_end": (
+                self.time_window_end.isoformat()
+                if self.time_window_end is not None
+                else None
+            ),
+            "pipeline_version": self.pipeline_version,
+            "telemetry_digest": prov.telemetry_digest if prov is not None else None,
+            "config_digest": self.config_digest,
+            "execution_timestamp": (
+                prov.execution_timestamp.isoformat() if prov is not None else None
+            ),
+            "stage_status": _to_json_compatible(self.stage_status),
+            "validation_summary": _to_json_compatible(self.validation_summary),
+            "provenance": compact_provenance,
+            "evidence_tally": (
+                _to_json_compatible(prov.evidence_tally) if prov is not None else {}
+            ),
+            "batch_loading": compact_batch_loading,
+            "record_count": len(compact_records),
+            "records": compact_records,
+            "issue_counts": issue_counts,
+            "critical_issues": critical_issues,
+            "issue_summary": issue_summary,
+            "omissions": [
+                "measurement.metadata",
+                "measurement.sensor_id",
+                "measurement.timestamp",
+                "per_record.calculation_provenance",
+                "per_record.overload_cycles_detail",
+                "per_record.nested_phase_and_symmetrical_substructures",
+                "non_critical_issue_instances",
+                "provenance.standards_and_assumptions_detail",
+            ],
         }
 
     def to_single_record_run_result(self, index: int = -1) -> Optional[ScientificRunResult]:
