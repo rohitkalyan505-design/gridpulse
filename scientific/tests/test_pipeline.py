@@ -1268,6 +1268,82 @@ class TestDeterministicScientificPipeline(unittest.TestCase):
             len(json.dumps(run_scientific_pipeline(pl_part, cfg).to_dict(), allow_nan=False)),
         )
 
+    def test_25_asset_spec_batch_id_mismatch_fails_closed_with_config_digest(self) -> None:
+        from scientific.pipeline.runner import _compute_config_digest
+
+        cfg = self._base_config(asset_spec=self.spec, with_thermal=False)
+        expected_config_digest = _compute_config_digest(cfg)
+        mismatched_asset_id = "TX-BATCH-99"
+
+        # (a) Dict payload with valid readings but mismatched asset_id vs asset_spec
+        payload = {
+            "asset_id": mismatched_asset_id,
+            "nominal_interval_seconds": 900,
+            "records": [{"timestamp": self.t0.isoformat(), "readings": _make_readings(p=300.0, q=400.0)}],
+        }
+        res = run_scientific_pipeline(payload, cfg)
+        self.assertIsInstance(res, ScientificPipelineResult)
+        self.assertEqual(res.asset_id, mismatched_asset_id)
+        self.assertEqual(res.config_digest, expected_config_digest)
+        self.assertIsNone(res.time_window_start)
+        self.assertIsNone(res.time_window_end)
+        self.assertIsNone(res.validation_summary)
+        self.assertEqual(res.electrical_features, [])
+        self.assertEqual(res.record_loadings, [])
+        self.assertIsNone(res.batch_loading)
+        self.assertEqual(res.phase_imbalances, [])
+        self.assertEqual(res.thermal_states, [])
+        self.assertIsNotNone(res.provenance)
+        self.assertEqual(res.provenance.evidence_tally, {})
+        self.assertEqual(
+            res.stage_status,
+            {
+                "ingestion": "COMPLETED",
+                "validation": "FAILED_CLOSED",
+                "features": "SKIPPED_UPSTREAM_FAILED",
+                "loading": "SKIPPED_UPSTREAM_FAILED",
+                "phase_imbalance": "SKIPPED_UPSTREAM_FAILED",
+                "thermal": "SKIPPED_UPSTREAM_FAILED",
+            },
+        )
+        mismatch_issues = [
+            i for i in res.issues if i.code == "ERR_ASSET_ID_MISMATCH"
+        ]
+        self.assertEqual(len(mismatch_issues), 1)
+        self.assertEqual(mismatch_issues[0].severity, IssueSeverity.CRITICAL)
+        self.assertEqual(mismatch_issues[0].stage, "pipeline")
+        self.assertEqual(mismatch_issues[0].field_name, "asset_id")
+        self.assertIn(mismatched_asset_id, mismatch_issues[0].message)
+        self.assertIn(self.spec.asset_id, mismatch_issues[0].message)
+
+        # Deterministic run_id preserved across different execution_timestamps
+        cfg_later = ScientificPipelineConfig(
+            execution_timestamp=self.exec_ts + timedelta(hours=1),
+            asset_spec=self.spec,
+        )
+        res_later = run_scientific_pipeline(payload, cfg_later)
+        self.assertEqual(res_later.run_id, res.run_id)
+        self.assertEqual(res_later.config_digest, expected_config_digest)
+
+        # (b) Pre-parsed RawTelemetryBatch mismatch path
+        rec = RawTelemetryRecord(asset_id=mismatched_asset_id, timestamp=self.t0, readings=[])
+        batch = RawTelemetryBatch(
+            asset_id=mismatched_asset_id,
+            nominal_interval_seconds=900,
+            records=[rec],
+        )
+        res_batch = run_scientific_pipeline(batch, cfg)
+        self.assertEqual(res_batch.config_digest, expected_config_digest)
+        self.assertEqual(res_batch.stage_status["ingestion"], "PROVIDED_BATCH")
+        self.assertEqual(res_batch.stage_status["validation"], "FAILED_CLOSED")
+        self.assertEqual(res_batch.electrical_features, [])
+        self.assertTrue(
+            any(
+                i.code == "ERR_ASSET_ID_MISMATCH" and i.severity == IssueSeverity.CRITICAL
+                for i in res_batch.issues
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

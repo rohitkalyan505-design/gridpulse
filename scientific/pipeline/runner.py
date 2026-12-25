@@ -791,6 +791,7 @@ def run_scientific_pipeline(
                 stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
             return _fail_closed_result(
                 telemetry_digest=telemetry_digest,
+                config_digest=config_digest,
                 config=config,
                 asset_id=batch_asset_id,
                 issues=issues,
