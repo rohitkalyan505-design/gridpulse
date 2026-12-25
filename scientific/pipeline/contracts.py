@@ -22,6 +22,7 @@ from scientific.contracts.issues import ProcessingIssue
 from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
 from scientific.contracts.provenance import EngineeringAssumption, ProvenanceMetadata
 from scientific.contracts.results import (
+    AnomalyAssessmentResult,
     ElectricalFeaturesResult,
     PhaseImbalanceResult,
     ScientificRunResult,
@@ -241,11 +242,32 @@ class ScientificPipelineConfig:
     pipeline_version: str = __version__
     standards_referenced: List[StandardReference] = field(default_factory=list)
     assumptions_applied: List[EngineeringAssumption] = field(default_factory=list)
+    anomaly_config: Optional[Any] = None
+    anomaly_baseline_spec: Optional[Any] = None
 
     def __post_init__(self) -> None:
         _validate_strict_utc_timestamp(self.execution_timestamp, "execution_timestamp")
         if not isinstance(self.pipeline_version, str) or not self.pipeline_version.strip():
             raise ValueError("pipeline_version must be a non-empty string.")
+        if self.anomaly_config is not None:
+            from scientific.anomaly.contracts import AnomalyDetectionConfig
+            if not isinstance(self.anomaly_config, AnomalyDetectionConfig):
+                raise TypeError(
+                    f"anomaly_config must be an AnomalyDetectionConfig instance or None, "
+                    f"got {type(self.anomaly_config).__name__}."
+                )
+        if self.anomaly_baseline_spec is not None:
+            from scientific.anomaly.contracts import AnomalyBaselineSpec
+            if not isinstance(self.anomaly_baseline_spec, AnomalyBaselineSpec):
+                raise TypeError(
+                    f"anomaly_baseline_spec must be an AnomalyBaselineSpec instance or None, "
+                    f"got {type(self.anomaly_baseline_spec).__name__}."
+                )
+            if self.anomaly_config is None:
+                raise ValueError(
+                    "anomaly_baseline_spec requires anomaly_config to be supplied; "
+                    "a baseline specification cannot be attached when anomaly detection is disabled."
+                )
 
 
 @dataclass(frozen=True)
@@ -274,6 +296,7 @@ class ScientificPipelineResult:
     stage_status: Dict[str, str] = field(default_factory=dict)
     config_digest: Optional[str] = None
     nominal_interval_seconds: Optional[float] = None
+    anomaly_assessment: Optional[AnomalyAssessmentResult] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -346,10 +369,19 @@ class ScientificPipelineResult:
             "batch_loading": _to_json_compatible(self.batch_loading),
             "phase_imbalances": _to_json_compatible(self.phase_imbalances),
             "thermal_states": _to_json_compatible(self.thermal_states),
+            "anomaly_assessment": _to_json_compatible(self.anomaly_assessment),
             "issues": [_serialize_issue(issue) for issue in self.issues],
         }
 
-    def to_compact_dict(self) -> Dict[str, Any]:
+    def to_compact_dict(
+        self,
+        *,
+        anomaly_warning_info_cap: int = 50,
+        anomaly_critical_page_size: Optional[int] = None,
+        anomaly_critical_max_page_bytes: Optional[int] = None,
+        anomaly_critical_page_index: int = 0,
+        audit_artifact_ref: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Serializes an explicitly versioned compact operational payload while
         leaving full-audit to_dict() completely unchanged.
@@ -499,10 +531,38 @@ class ScientificPipelineResult:
             else None
         )
 
+        compact_anomaly: Optional[Dict[str, Any]] = None
+        if self.anomaly_assessment is not None:
+            from scientific.anomaly.serialization import serialize_compact_anomaly_assessment
+            compact_anomaly = serialize_compact_anomaly_assessment(
+                self.anomaly_assessment,
+                warning_info_cap=anomaly_warning_info_cap,
+                critical_page_size=anomaly_critical_page_size,
+                critical_max_page_bytes=anomaly_critical_max_page_bytes,
+                critical_page_index=anomaly_critical_page_index,
+                audit_artifact_ref=audit_artifact_ref,
+            )
+
+        omissions = [
+            "measurement.metadata",
+            "measurement.sensor_id",
+            "measurement.timestamp",
+            "per_record.calculation_provenance",
+            "per_record.overload_cycles_detail",
+            "per_record.nested_phase_and_symmetrical_substructures",
+            "non_critical_issue_instances",
+            "provenance.standards_and_assumptions_detail",
+        ]
+        if compact_anomaly is not None:
+            for item in compact_anomaly.get("omissions", []):
+                tag = f"anomaly.{item}"
+                if tag not in omissions:
+                    omissions.append(tag)
+
         return {
             "schema_version": COMPACT_SCHEMA_VERSION,
             "mode": COMPACT_SERIALIZATION_MODE,
-            "audit_artifact_ref": None,
+            "audit_artifact_ref": audit_artifact_ref,
             "run_id": self.run_id,
             "asset_id": self.asset_id,
             "time_window_start": (
@@ -528,21 +588,13 @@ class ScientificPipelineResult:
                 _to_json_compatible(prov.evidence_tally) if prov is not None else {}
             ),
             "batch_loading": compact_batch_loading,
+            "anomaly_assessment": compact_anomaly,
             "record_count": len(compact_records),
             "records": compact_records,
             "issue_counts": issue_counts,
             "critical_issues": critical_issues,
             "issue_summary": issue_summary,
-            "omissions": [
-                "measurement.metadata",
-                "measurement.sensor_id",
-                "measurement.timestamp",
-                "per_record.calculation_provenance",
-                "per_record.overload_cycles_detail",
-                "per_record.nested_phase_and_symmetrical_substructures",
-                "non_critical_issue_instances",
-                "provenance.standards_and_assumptions_detail",
-            ],
+            "omissions": omissions,
         }
 
     def to_single_record_run_result(self, index: int = -1) -> Optional[ScientificRunResult]:
@@ -596,5 +648,6 @@ class ScientificPipelineResult:
             transformer_loading=tl,
             thermal_state=th,
             phase_imbalance=pi,
+            anomaly_assessment=self.anomaly_assessment,
             issues=list(self.issues),
         )

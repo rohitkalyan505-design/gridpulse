@@ -1,8 +1,8 @@
 # GridPulse Scientific Engine Architecture & Contracts
 
-## Status: Phase 2 — Steps 1–6 Implemented (Steps 7–8 Contracts Only)
+## Status: Phase 2 — Steps 1–7 Implemented (Step 8 Contracts Only)
 
-This document defines the architectural specifications, shared contracts, and operational invariants for the GridPulse Python Scientific Engine. Steps 1–6 (contracts, ingestion, validation, electrical calculations, loading analytics, thermal modeling, and phase imbalance) are implemented and hardened; Steps 7–8 (`anomaly/` and `decisions/`) contain contract definitions only.
+This document defines the architectural specifications, shared contracts, and operational invariants for the GridPulse Python Scientific Engine. Steps 1–7 (contracts, ingestion, validation, electrical calculations, loading analytics, thermal modeling, phase imbalance, deterministic pipeline orchestration, and anomaly detection M1–M7) are implemented; Step 8 (`decisions/`) contains contract definitions only.
 
 ---
 
@@ -295,5 +295,34 @@ Citing an engineering standard (e.g., `IEEE C57.91-2011`, `IEC 60076-7:2018`) do
 ### Digest & Run-Identity Contract
 
 - **`telemetry_digest`** (`ProvenanceMetadata.telemetry_digest`): SHA-256 hex digest of the **exact caller-supplied input representation** serialized canonically via `_to_json_compatible`. A raw dictionary payload and a semantically equivalent pre-parsed `RawTelemetryBatch` dataclass may therefore produce different `telemetry_digest` and `run_id` values.
-- **`config_digest`** (`ScientificPipelineResult.config_digest`): SHA-256 hex digest over all result-affecting fields of `ScientificPipelineConfig` (excluding `execution_timestamp`), with unambiguous type-tagged mapping keys and strict-UTC datetime normalization.
+- **`config_digest`** (`ScientificPipelineResult.config_digest`): SHA-256 hex digest over all result-affecting fields of `ScientificPipelineConfig` (excluding `execution_timestamp`), with unambiguous type-tagged mapping keys and strict-UTC datetime normalization. When `anomaly_config` or `anomaly_baseline_spec` is `None`, those keys are omitted so historical digests and `run_id` values remain unchanged.
 - **`run_id`** (`ScientificPipelineResult.run_id`): Deterministic `run-<sha256[:24]>` derived from `(telemetry_digest, config_digest, asset_id, pipeline_version, time_window_start, time_window_end)`. `execution_timestamp` is excluded so repeated executions with identical inputs and configuration yield identical `run_id` values.
+
+---
+
+## 16. Anomaly Detection Architecture & Compact Serialization (Stages 4.4–4.8)
+
+### Detectors Implemented (`scientific/anomaly/detectors/`)
+
+| ID | Class | Method Type | Core Inputs & Behavior |
+| :-- | :-- | :-- | :-- |
+| `M1_EXCURSION` | `ExcursionPersistenceDetector` | `DETERMINISTIC` | Reuses Step 4 `OverloadCycle` (normal terminating samples excluded); checks configured voltage and imbalance (`VUF`/`PVUR`/`CUF`/`CMUR`) excursions. |
+| `M2_RATE_OF_CHANGE` | `RateOfChangeDetector` | `DETERMINISTIC` | Step-jump and `|dX/dt|` checks across continuous strict-UTC intervals (`0 < dt <= max_gap`); optional spike-and-return tagging; zero interpolation. |
+| `M3_CONSISTENCY` | `ElectricalConsistencyDetector` | `DETERMINISTIC` | Reuses `S_meas` vs `S_calc`, `PF_meas` vs `PF_calc`, and `WARN_ANOMALOUS_MEASURED_GRADIENT`; suppresses PF checks when `S <= max(1e-6 kVA, min_apparent_power_kva)`. |
+| `M5_TELEMETRY_INTEGRITY` | `TelemetryIntegrityDetector` | `DETERMINISTIC` | Deduplicates upstream integrity issues; checks cadence/gaps using `nominal_interval_seconds * gap_multiplier` only when supplied; strictly emits `DATA_QUALITY_OBSERVATION`. |
+| `M4_THERMAL_RESIDUAL` | `ThermalResidualDetector` | `HYBRID_PHYSICS_STATISTICAL` | Compares `MEASURED` oil/hot-spot temps against Stage 4.4 `ONE_STEP_AHEAD_PRIOR_STATE` modeled references on matching strict-UTC, non-quarantined steps. |
+| `M6_BASELINE_MAD` | `RobustBaselineDetector` | `STATISTICAL` | Modified z-score `0.67448975 * (x - median) / MAD` (`unit="ratio"`, `score_method="MODIFIED_MAD_Z"`, `evidence=INFERRED`). `MAD == 0` without explicit floor reports `INSUFFICIENT_EVIDENCE`. |
+| `M7_DRIFT` | `DriftDetector` | `STATISTICAL` | Bounded Theil–Sen slope + tie-adjusted Mann–Kendall (`<= max_pairwise_samples`, default `500`) and two-sided Page–Hinkley reset across continuity breaks (`evidence=INFERRED`). |
+
+### Core Semantics & Safety Invariants
+
+- **Single authoritative timestamp:** `ScientificPipelineConfig.execution_timestamp` (strict UTC). `AnomalyDetectionConfig` carries no separate `execution_timestamp`.
+- **Full-result requirement:** `AnomalyDetectionInput` strictly requires a full `ScientificPipelineResult` and rejects `to_compact_dict()` or raw dictionaries.
+- **Stable event identity:** `evt-{sha256[:24]}` over `(asset_id, detector_id, category, channel_name, start_time)`. Mutable `end_time`, `duration_seconds`, `sample_count`, and `peak_score` are excluded.
+- **Anomaly flags & scores:** `anomaly_detected=True` only when at least one non-`DATA_QUALITY_OBSERVATION` event exists. Pure M5 events never set `anomaly_detected=True`. `drift_detected=True` only for `DRIFT_OBSERVATION` events. `anomaly_score`/`drift_score` are `None` (never `0.0`) when unavailable; `confidence` remains `None`.
+- **Compact serialization & critical-event preservation (`scientific/anomaly/serialization.py`):** Uses schema `gridpulse.anomaly.compact.v1`, readable `{value, unit, quality, evidence}` objects, deterministic `paginate_critical_events()` (never silently drops or summarizes `CRITICAL` events), deterministic `WARNING`/`INFO` capping with exact omitted counts and grouped summaries, and `audit_artifact_ref=None` until real external storage persists an object.
+- **Known limitations & non-goals:**
+  - `PhysicalBoundaryRule` (Step 2 validation contract) is intentionally decoupled from `M2_RATE_OF_CHANGE` `RateLimitRule` (explicit caller-configured behavioral rate-of-change screening) so physical data-quality boundaries are never silently inherited as behavioral anomaly thresholds.
+  - Teacher-forced one-step-ahead thermal modeled references may damp slow cumulative sensor-offset drift and are not independent model validation.
+  - Harmonic distortion power is unmetered, so `S_meas != S_calc` does not unambiguously prove meter or transformer failure.
+  - Machine learning detectors (M8), site-local timezone bucketing, DGA/chemical diagnostics, field calibration, customer deployment validation, and autonomous control remain deferred / out of scope.

@@ -187,11 +187,19 @@ def _compute_config_digest(config: ScientificPipelineConfig) -> str:
     """
     Computes a deterministic SHA-256 hex digest covering every result-affecting
     field of ScientificPipelineConfig while explicitly excluding execution_timestamp.
+
+    Backward-compatibility guarantee (Stage 4.7):
+    When anomaly_config or anomaly_baseline_spec is None, those keys are omitted
+    so historical config_digest and run_id values remain byte-for-byte identical.
     """
     result_affecting_fields = {
         f.name: _canonicalize_config_value(getattr(config, f.name))
         for f in fields(config)
         if f.name != "execution_timestamp"
+        and not (
+            f.name in ("anomaly_config", "anomaly_baseline_spec")
+            and getattr(config, f.name) is None
+        )
     }
     canonical_bytes = json.dumps(
         result_affecting_fields,
@@ -691,6 +699,8 @@ def run_scientific_pipeline(
         "phase_imbalance": "PENDING",
         "thermal": "PENDING",
     }
+    if config.anomaly_config is not None:
+        stage_status["anomaly"] = "PENDING"
 
     # 0. Canonical telemetry digest (raw telemetry only) & canonical config digest
     telemetry_digest, digest_issue = _compute_canonical_digest(raw_input)
@@ -710,6 +720,8 @@ def run_scientific_pipeline(
             stage_status["ingestion"] = "FAILED_CLOSED"
             for st in ("validation", "features", "loading", "phase_imbalance", "thermal"):
                 stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+            if config.anomaly_config is not None:
+                stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
             return _fail_closed_result(
                 telemetry_digest=telemetry_digest,
                 config_digest=config_digest,
@@ -739,6 +751,8 @@ def run_scientific_pipeline(
         stage_status["ingestion"] = "FAILED_CLOSED"
         for st in ("validation", "features", "loading", "phase_imbalance", "thermal"):
             stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        if config.anomaly_config is not None:
+            stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -764,6 +778,8 @@ def run_scientific_pipeline(
         stage_status["validation"] = "FAILED_CLOSED"
         for st in ("features", "loading", "phase_imbalance", "thermal"):
             stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        if config.anomaly_config is not None:
+            stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -791,6 +807,8 @@ def run_scientific_pipeline(
             stage_status["validation"] = "FAILED_CLOSED"
             for st in ("features", "loading", "phase_imbalance", "thermal"):
                 stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+            if config.anomaly_config is not None:
+                stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
             return _fail_closed_result(
                 telemetry_digest=telemetry_digest,
                 config_digest=config_digest,
@@ -836,6 +854,8 @@ def run_scientific_pipeline(
         stage_status["validation"] = "FAILED_CLOSED"
         for st in ("features", "loading", "phase_imbalance", "thermal"):
             stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        if config.anomaly_config is not None:
+            stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -855,6 +875,8 @@ def run_scientific_pipeline(
     if not validated_batch.records:
         for st in ("features", "loading", "phase_imbalance", "thermal"):
             stage_status[st] = "SKIPPED_EMPTY_BATCH"
+        if config.anomaly_config is not None:
+            stage_status["anomaly"] = "SKIPPED_EMPTY_BATCH"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -919,6 +941,8 @@ def run_scientific_pipeline(
         stage_status["features"] = "FAILED_CLOSED"
         for st in ("loading", "phase_imbalance", "thermal"):
             stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
+        if config.anomaly_config is not None:
+            stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
         run_id = _compute_deterministic_run_id(
             telemetry_digest,
             config_digest,
@@ -1195,7 +1219,7 @@ def run_scientific_pipeline(
         window_end=window_end,
     )
 
-    return ScientificPipelineResult(
+    pipeline_result = ScientificPipelineResult(
         run_id=run_id,
         asset_id=batch_asset_id,
         time_window_start=window_start,
@@ -1213,3 +1237,82 @@ def run_scientific_pipeline(
         config_digest=config_digest,
         nominal_interval_seconds=float(validated_batch.nominal_interval_seconds),
     )
+
+    # 9. Optional Anomaly Detection (Stage 4.7) — consumes FULL ScientificPipelineResult
+    if config.anomaly_config is not None:
+        # F-A2: Fail closed cleanly on baseline asset mismatch while preserving all valid Steps 1–6 outputs.
+        baseline_spec = config.anomaly_baseline_spec
+        if baseline_spec is not None and (
+            not _is_valid_asset_id(baseline_spec.asset_id)
+            or baseline_spec.asset_id != batch_asset_id
+        ):
+            mismatch_issues = list(issues) + [
+                ProcessingIssue(
+                    stage=STAGE_NAME,
+                    severity=IssueSeverity.CRITICAL,
+                    code=ERR_ASSET_ID_MISMATCH,
+                    message=(
+                        f"anomaly_baseline_spec.asset_id {baseline_spec.asset_id!r} does not match "
+                        f"pipeline asset_id {batch_asset_id!r}. Anomaly execution skipped without "
+                        f"discarding valid Steps 1–6 outputs."
+                    ),
+                    field_name="anomaly_baseline_spec.asset_id",
+                    timestamp=None,
+                )
+            ]
+            final_stage_status = dict(stage_status)
+            final_stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
+            return ScientificPipelineResult(
+                run_id=pipeline_result.run_id,
+                asset_id=pipeline_result.asset_id,
+                time_window_start=pipeline_result.time_window_start,
+                time_window_end=pipeline_result.time_window_end,
+                pipeline_version=pipeline_result.pipeline_version,
+                provenance=pipeline_result.provenance,
+                validation_summary=pipeline_result.validation_summary,
+                electrical_features=pipeline_result.electrical_features,
+                record_loadings=pipeline_result.record_loadings,
+                batch_loading=pipeline_result.batch_loading,
+                phase_imbalances=pipeline_result.phase_imbalances,
+                thermal_states=pipeline_result.thermal_states,
+                issues=mismatch_issues,
+                stage_status=final_stage_status,
+                config_digest=pipeline_result.config_digest,
+                nominal_interval_seconds=pipeline_result.nominal_interval_seconds,
+                anomaly_assessment=None,
+            )
+
+        from scientific.anomaly.contracts import AnomalyDetectionInput
+        from scientific.anomaly.engine import TransformerAnomalyEngine
+
+        anom_input = AnomalyDetectionInput(
+            pipeline_result=pipeline_result,
+            config=config.anomaly_config,
+            asset_spec=config.asset_spec,
+            baseline_spec=baseline_spec,
+            nominal_interval_seconds=float(validated_batch.nominal_interval_seconds),
+        )
+        anomaly_result = TransformerAnomalyEngine().assess(anom_input)
+        final_stage_status = dict(stage_status)
+        final_stage_status["anomaly"] = anomaly_result.evaluation_status or "FAILED_CLOSED"
+        return ScientificPipelineResult(
+            run_id=pipeline_result.run_id,
+            asset_id=pipeline_result.asset_id,
+            time_window_start=pipeline_result.time_window_start,
+            time_window_end=pipeline_result.time_window_end,
+            pipeline_version=pipeline_result.pipeline_version,
+            provenance=pipeline_result.provenance,
+            validation_summary=pipeline_result.validation_summary,
+            electrical_features=pipeline_result.electrical_features,
+            record_loadings=pipeline_result.record_loadings,
+            batch_loading=pipeline_result.batch_loading,
+            phase_imbalances=pipeline_result.phase_imbalances,
+            thermal_states=pipeline_result.thermal_states,
+            issues=pipeline_result.issues,
+            stage_status=final_stage_status,
+            config_digest=pipeline_result.config_digest,
+            nominal_interval_seconds=pipeline_result.nominal_interval_seconds,
+            anomaly_assessment=anomaly_result,
+        )
+
+    return pipeline_result
