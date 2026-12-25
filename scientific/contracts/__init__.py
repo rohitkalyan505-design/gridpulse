@@ -21,6 +21,10 @@ from scientific.contracts.enums import (
     AngleUnit,
     PhasorAngleConvention,
     DeratingMethod,
+    AnomalyCategory,
+    AnomalyAttribution,
+    EvaluationStatus,
+    DetectorMethodType,
 )
 from scientific.contracts.standards import StandardReference
 from scientific.contracts.measurement import (
@@ -76,6 +80,10 @@ __all__ = [
     "AngleUnit",
     "PhasorAngleConvention",
     "DeratingMethod",
+    "AnomalyCategory",
+    "AnomalyAttribution",
+    "EvaluationStatus",
+    "DetectorMethodType",
     # Standards
     "StandardReference",
     # Measurement & Units

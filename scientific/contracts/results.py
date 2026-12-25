@@ -29,6 +29,7 @@ import uuid
 
 from scientific.contracts.enums import (
     AgingStandardPreference,
+    EvaluationStatus,
     EvidenceClassification,
     InsulationSystemType,
     LoadingState,
@@ -37,7 +38,11 @@ from scientific.contracts.enums import (
     ThermalModelStandard,
 )
 from scientific.contracts.issues import ProcessingIssue
-from scientific.contracts.measurement import Measurement, _validate_strict_utc_timestamp
+from scientific.contracts.measurement import (
+    Measurement,
+    _validate_strict_utc_timestamp,
+    is_finite_real,
+)
 from scientific.contracts.provenance import ProvenanceMetadata
 
 
@@ -347,6 +352,16 @@ class ThermalStateResult:
     issues: List[ProcessingIssue] = field(default_factory=list)
     calculation_provenance: Dict[str, Any] = field(default_factory=dict)
 
+    # Stage 4.4: Optional modeled-only reference fields (separate from measured outputs).
+    # Limitation: When modeled_reference_basis == "ONE_STEP_AHEAD_PRIOR_STATE", values are
+    # teacher-forced one-step-ahead predictions from prior thermal state. Slow cumulative
+    # sensor-offset drift may be damped; this reference is not independent model validation.
+    modeled_top_oil_temp_c: Optional[Measurement[float]] = None
+    modeled_top_oil_rise_k: Optional[Measurement[float]] = None
+    modeled_hot_spot_temp_c: Optional[Measurement[float]] = None
+    modeled_hot_spot_rise_k: Optional[Measurement[float]] = None
+    modeled_reference_basis: Optional[str] = None
+
 
 
 @dataclass(frozen=True)
@@ -379,9 +394,9 @@ class PhaseImbalanceResult:
 @dataclass(frozen=True)
 class AnomalyAssessmentResult:
     """
-    Contract defining future anomaly detection results.
-    Statistical baseline learning, residual analysis, and ML models
-    are deferred to later steps.
+    Contract defining anomaly detection assessment results.
+    Preserves Step 1 fields and positional compatibility; Stage 4.4 extends
+    the contract with optional trailing fields for event-level auditing.
     """
     is_computed: bool = False
     anomaly_detected: bool = False
@@ -390,6 +405,86 @@ class AnomalyAssessmentResult:
     drift_score: Optional[Measurement[float]] = None
     flagged_dimensions: List[str] = field(default_factory=list)
     confidence: Optional[float] = None
+    # Stage 4.4 optional trailing fields
+    asset_id: Optional[str] = None
+    evaluation_status: Optional[str] = None
+    time_window_start: Optional[datetime] = None
+    time_window_end: Optional[datetime] = None
+    events: List[Any] = field(default_factory=list)
+    detector_statuses: Dict[str, Any] = field(default_factory=dict)
+    data_quality_event_count: int = 0
+    qualifying_anomaly_event_count: int = 0
+    baseline_id: Optional[str] = None
+    config_digest: Optional[str] = None
+    issues: List[ProcessingIssue] = field(default_factory=list)
+    calculation_provenance: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.anomaly_score is not None:
+            if not isinstance(self.anomaly_score, Measurement):
+                raise ValueError("anomaly_score must be a Measurement instance or None.")
+            if self.anomaly_score.unit != "ratio":
+                raise ValueError(
+                    f"anomaly_score must use canonical dimensionless unit 'ratio', got {self.anomaly_score.unit!r}."
+                )
+        if self.drift_score is not None:
+            if not isinstance(self.drift_score, Measurement):
+                raise ValueError("drift_score must be a Measurement instance or None.")
+            if self.drift_score.unit != "ratio":
+                raise ValueError(
+                    f"drift_score must use canonical dimensionless unit 'ratio', got {self.drift_score.unit!r}."
+                )
+        if self.confidence is not None:
+            if not is_finite_real(self.confidence):
+                raise ValueError(
+                    f"confidence must be a finite numeric value (not bool) or None, got {self.confidence!r}."
+                )
+        if self.asset_id is not None:
+            if not isinstance(self.asset_id, str) or not self.asset_id or self.asset_id != self.asset_id.strip():
+                raise ValueError(
+                    f"asset_id must be a non-empty trimmed string or None, got {self.asset_id!r}."
+                )
+        if self.evaluation_status is not None:
+            valid_statuses = {s.value for s in EvaluationStatus}
+            if isinstance(self.evaluation_status, EvaluationStatus):
+                object.__setattr__(self, "evaluation_status", self.evaluation_status.value)
+            elif not isinstance(self.evaluation_status, str) or self.evaluation_status not in valid_statuses:
+                raise ValueError(
+                    f"evaluation_status must be one of {sorted(valid_statuses)} or None, "
+                    f"got {self.evaluation_status!r}."
+                )
+        if self.time_window_start is not None:
+            _validate_strict_utc_timestamp(self.time_window_start, "AnomalyAssessmentResult.time_window_start")
+        if self.time_window_end is not None:
+            _validate_strict_utc_timestamp(self.time_window_end, "AnomalyAssessmentResult.time_window_end")
+        if (
+            self.time_window_start is not None
+            and self.time_window_end is not None
+            and self.time_window_end < self.time_window_start
+        ):
+            raise ValueError("time_window_end cannot precede time_window_start.")
+        for count_name, count_val in (
+            ("data_quality_event_count", self.data_quality_event_count),
+            ("qualifying_anomaly_event_count", self.qualifying_anomaly_event_count),
+        ):
+            if isinstance(count_val, bool) or not isinstance(count_val, int) or count_val < 0:
+                raise ValueError(
+                    f"{count_name} must be a non-negative integer (not bool), got {count_val!r}."
+                )
+        if self.baseline_id is not None:
+            if not isinstance(self.baseline_id, str) or not self.baseline_id or self.baseline_id != self.baseline_id.strip():
+                raise ValueError(
+                    f"baseline_id must be a non-empty trimmed string or None, got {self.baseline_id!r}."
+                )
+        if self.config_digest is not None:
+            if (
+                not isinstance(self.config_digest, str)
+                or len(self.config_digest) != 64
+                or not all(c in "0123456789abcdefABCDEF" for c in self.config_digest)
+            ):
+                raise ValueError(
+                    f"config_digest must be a 64-character SHA-256 hex string or None, got {self.config_digest!r}."
+                )
 
 
 @dataclass(frozen=True)
@@ -570,6 +665,11 @@ class ScientificRunResult:
                     "v_reference_temperature_c": _to_json_compatible(self.thermal_state.v_reference_temperature_c),
                     "issues": [_serialize_issue(issue) for issue in self.thermal_state.issues],
                     "calculation_provenance": _to_json_compatible(self.thermal_state.calculation_provenance),
+                    "modeled_top_oil_temp_c": serialize_measurement(self.thermal_state.modeled_top_oil_temp_c),
+                    "modeled_top_oil_rise_k": serialize_measurement(self.thermal_state.modeled_top_oil_rise_k),
+                    "modeled_hot_spot_temp_c": serialize_measurement(self.thermal_state.modeled_hot_spot_temp_c),
+                    "modeled_hot_spot_rise_k": serialize_measurement(self.thermal_state.modeled_hot_spot_rise_k),
+                    "modeled_reference_basis": self.thermal_state.modeled_reference_basis,
                 }
                 if self.thermal_state
                 else None
@@ -604,6 +704,28 @@ class ScientificRunResult:
                     "drift_score": serialize_measurement(self.anomaly_assessment.drift_score),
                     "flagged_dimensions": _to_json_compatible(self.anomaly_assessment.flagged_dimensions),
                     "confidence": _to_json_compatible(self.anomaly_assessment.confidence),
+                    "asset_id": self.anomaly_assessment.asset_id,
+                    "evaluation_status": self.anomaly_assessment.evaluation_status,
+                    "time_window_start": (
+                        self.anomaly_assessment.time_window_start.isoformat()
+                        if self.anomaly_assessment.time_window_start is not None
+                        else None
+                    ),
+                    "time_window_end": (
+                        self.anomaly_assessment.time_window_end.isoformat()
+                        if self.anomaly_assessment.time_window_end is not None
+                        else None
+                    ),
+                    "events": _to_json_compatible(self.anomaly_assessment.events),
+                    "detector_statuses": _to_json_compatible(self.anomaly_assessment.detector_statuses),
+                    "data_quality_event_count": self.anomaly_assessment.data_quality_event_count,
+                    "qualifying_anomaly_event_count": self.anomaly_assessment.qualifying_anomaly_event_count,
+                    "baseline_id": self.anomaly_assessment.baseline_id,
+                    "config_digest": self.anomaly_assessment.config_digest,
+                    "issues": [_serialize_issue(issue) for issue in self.anomaly_assessment.issues],
+                    "calculation_provenance": _to_json_compatible(
+                        self.anomaly_assessment.calculation_provenance
+                    ),
                 }
                 if self.anomaly_assessment
                 else None

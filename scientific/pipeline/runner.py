@@ -637,6 +637,7 @@ def _fail_closed_result(
     issues: List[ProcessingIssue],
     stage_status: Dict[str, str],
     validation_summary: Optional[ValidationSummary] = None,
+    nominal_interval_seconds: Optional[float] = None,
 ) -> ScientificPipelineResult:
     """Constructs a structured fail-closed ScientificPipelineResult."""
     run_id = _compute_deterministic_run_id(
@@ -664,6 +665,7 @@ def _fail_closed_result(
         issues=issues,
         stage_status=stage_status,
         config_digest=config_digest,
+        nominal_interval_seconds=nominal_interval_seconds,
     )
 
 
@@ -796,6 +798,7 @@ def run_scientific_pipeline(
                 asset_id=batch_asset_id,
                 issues=issues,
                 stage_status=stage_status,
+                nominal_interval_seconds=float(raw_batch.nominal_interval_seconds),
             )
 
     boundary_failed = False
@@ -840,6 +843,7 @@ def run_scientific_pipeline(
             asset_id=batch_asset_id,
             issues=issues,
             stage_status=stage_status,
+            nominal_interval_seconds=float(raw_batch.nominal_interval_seconds),
         )
 
     # 3. Telemetry Validation (Step 2)
@@ -859,6 +863,7 @@ def run_scientific_pipeline(
             issues=issues,
             stage_status=stage_status,
             validation_summary=validated_batch.validation_summary,
+            nominal_interval_seconds=float(validated_batch.nominal_interval_seconds),
         )
 
     # Enforce strict UTC on validated record timestamps as well
@@ -933,6 +938,7 @@ def run_scientific_pipeline(
             issues=issues,
             stage_status=stage_status,
             config_digest=config_digest,
+            nominal_interval_seconds=float(validated_batch.nominal_interval_seconds),
         )
     stage_status["features"] = "COMPLETED"
 
@@ -1205,4 +1211,5 @@ def run_scientific_pipeline(
         issues=issues,
         stage_status=stage_status,
         config_digest=config_digest,
+        nominal_interval_seconds=float(validated_batch.nominal_interval_seconds),
     )

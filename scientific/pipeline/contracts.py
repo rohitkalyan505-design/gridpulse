@@ -7,6 +7,7 @@ orchestration of scientific Steps 1–6 without modifying existing contracts.
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from scientific import __version__
@@ -272,10 +273,30 @@ class ScientificPipelineResult:
     issues: List[ProcessingIssue] = field(default_factory=list)
     stage_status: Dict[str, str] = field(default_factory=dict)
     config_digest: Optional[str] = None
+    nominal_interval_seconds: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
             raise ValueError("run_id must be a deterministic non-empty string.")
+        if self.nominal_interval_seconds is not None:
+            if isinstance(self.nominal_interval_seconds, bool) or not isinstance(
+                self.nominal_interval_seconds, (int, float)
+            ):
+                raise ValueError(
+                    "nominal_interval_seconds must be a strictly positive finite number (not bool) or None, "
+                    f"got {self.nominal_interval_seconds!r}."
+                )
+            try:
+                numeric_interval = float(self.nominal_interval_seconds)
+            except OverflowError as ex:
+                raise ValueError(
+                    "nominal_interval_seconds must be a strictly positive finite number or None."
+                ) from ex
+            if not math.isfinite(numeric_interval) or numeric_interval <= 0.0:
+                raise ValueError(
+                    "nominal_interval_seconds must be a strictly positive finite number or None, "
+                    f"got {self.nominal_interval_seconds!r}."
+                )
         if self.config_digest is not None:
             if (
                 not isinstance(self.config_digest, str)
@@ -316,6 +337,7 @@ class ScientificPipelineResult:
             ),
             "pipeline_version": self.pipeline_version,
             "config_digest": self.config_digest,
+            "nominal_interval_seconds": _to_json_compatible(self.nominal_interval_seconds),
             "stage_status": _to_json_compatible(self.stage_status),
             "provenance": _to_json_compatible(self.provenance),
             "validation_summary": _to_json_compatible(self.validation_summary),

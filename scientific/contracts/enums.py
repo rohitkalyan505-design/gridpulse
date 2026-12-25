@@ -174,3 +174,52 @@ class DeratingMethod(str, Enum):
     MANUFACTURER_CURVE = "MANUFACTURER_CURVE"
     NONE = "NONE"
 
+
+# ==============================================================================
+# Stage 4.4: Anomaly Detection Contract Enumerations
+# ==============================================================================
+
+class AnomalyCategory(str, Enum):
+    """High-level physical or telemetry category of an anomaly observation."""
+    LOADING = "LOADING"
+    PHASE_IMBALANCE = "PHASE_IMBALANCE"
+    VOLTAGE_ELECTRICAL = "VOLTAGE_ELECTRICAL"
+    THERMAL = "THERMAL"
+    TELEMETRY_SENSOR = "TELEMETRY_SENSOR"
+    TEMPORAL_DRIFT = "TEMPORAL_DRIFT"
+    MULTIVARIATE = "MULTIVARIATE"
+
+
+class AnomalyAttribution(str, Enum):
+    """
+    Causal attribution class separating data-quality diagnostics from
+    operational excursions, behavioral deviations, residuals, and drift.
+    DATA_QUALITY_OBSERVATION must never independently set anomaly_detected=True.
+    """
+    DATA_QUALITY_OBSERVATION = "DATA_QUALITY_OBSERVATION"
+    MEASUREMENT_INCONSISTENCY = "MEASUREMENT_INCONSISTENCY"
+    OPERATIONAL_EXCURSION = "OPERATIONAL_EXCURSION"
+    BEHAVIORAL_DEVIATION = "BEHAVIORAL_DEVIATION"
+    MODEL_RESIDUAL_OBSERVATION = "MODEL_RESIDUAL_OBSERVATION"
+    DRIFT_OBSERVATION = "DRIFT_OBSERVATION"
+
+
+class EvaluationStatus(str, Enum):
+    """Explicit evaluation outcome for an anomaly detector or overall assessment."""
+    EVALUATED = "EVALUATED"
+    PARTIAL = "PARTIAL"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+    SKIPPED_DISABLED = "SKIPPED_DISABLED"
+    SKIPPED_MISSING_ASSET_SPEC = "SKIPPED_MISSING_ASSET_SPEC"
+    SKIPPED_MISSING_BASELINE = "SKIPPED_MISSING_BASELINE"
+    SKIPPED_MISSING_THERMAL = "SKIPPED_MISSING_THERMAL"
+    FAILED_CLOSED = "FAILED_CLOSED"
+
+
+class DetectorMethodType(str, Enum):
+    """Mathematical methodology class of an anomaly detector."""
+    DETERMINISTIC = "DETERMINISTIC"
+    STATISTICAL = "STATISTICAL"
+    HYBRID_PHYSICS_STATISTICAL = "HYBRID_PHYSICS_STATISTICAL"
+    ML = "ML"  # Reserved; deferred until validated field data exists
+

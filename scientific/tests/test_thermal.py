@@ -2378,5 +2378,196 @@ class TestStage343SolverNumericalSafety(unittest.TestCase):
         self.assertEqual(CANONICAL_UNITS["degC"].dimension, "temperature")
 
 
+class TestStage44ThermalModeledReferences(unittest.TestCase):
+    """Tests optional modeled-only reference fields on ThermalStateResult (zero extra solver pass)."""
+
+    def setUp(self) -> None:
+        self.engine = ThermalCalculationEngine()
+        self.t0 = datetime(2026, 12, 25, 6, 0, 0, tzinfo=timezone.utc)
+        self.t1 = self.t0 + timedelta(hours=1)
+        self.t2 = self.t1 + timedelta(hours=1)
+        self.t3 = self.t2 + timedelta(hours=1)
+        self.params = make_valid_ieee_params("TX-01")
+
+    def _run(self, loading, *, amb=None, oil=None, hs=None, prior=None, params="DEFAULT", tol=7200.0):
+        inp = ThermalAnalysisInput(
+            asset_id="TX-01",
+            loading_results=loading,
+            thermal_parameters=self.params if params == "DEFAULT" else params,
+            insulation_system=InsulationSystemType.THERMALLY_UPGRADED_PAPER,
+            thermal_model_standard=ThermalModelStandard.IEEE,
+            aging_standard=AgingStandardPreference.IEEE,
+            ambient_temperature_series=amb,
+            measured_top_oil_series=oil,
+            measured_hot_spot_series=hs,
+            initial_prior_thermal_state=prior,
+            continuity_tolerance_seconds=tol,
+        )
+        return self.engine.analyze_batch(inp)
+
+    def test_01_measured_and_modeled_coexist_without_overwriting_measured(self) -> None:
+        res, _ = self._run(
+            [make_loading_record(1.0, self.t0), make_loading_record(1.2, self.t1)],
+            amb=[30.0, 32.0],
+            oil=[85.0, 99.0],
+            hs=[110.0, 125.0],
+        )
+        # Step 0 has no prior state: modeled reference MUST be None (never copy raw sensor)
+        self.assertEqual(res[0].top_oil_temp_c.value, 85.0)
+        self.assertEqual(res[0].top_oil_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertIsNone(res[0].modeled_top_oil_temp_c)
+        self.assertIsNone(res[0].modeled_hot_spot_temp_c)
+        self.assertIsNone(res[0].modeled_reference_basis)
+
+        # Step 1 preserves measured values unchanged AND exposes separate modeled reference
+        self.assertEqual(res[1].top_oil_temp_c.value, 99.0)
+        self.assertEqual(res[1].top_oil_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertEqual(res[1].hot_spot_temp_c.value, 125.0)
+        self.assertEqual(res[1].hot_spot_temp_c.evidence, EvidenceClassification.MEASURED)
+
+        self.assertIsNotNone(res[1].modeled_top_oil_temp_c)
+        self.assertIsNotNone(res[1].modeled_top_oil_rise_k)
+        self.assertIsNotNone(res[1].modeled_hot_spot_temp_c)
+        self.assertIsNotNone(res[1].modeled_hot_spot_rise_k)
+        self.assertEqual(res[1].modeled_top_oil_temp_c.evidence, EvidenceClassification.MODELED)
+        self.assertEqual(res[1].modeled_hot_spot_temp_c.evidence, EvidenceClassification.MODELED)
+        self.assertNotAlmostEqual(res[1].modeled_top_oil_temp_c.value, 99.0)
+        self.assertNotAlmostEqual(res[1].modeled_hot_spot_temp_c.value, 125.0)
+        self.assertEqual(res[1].modeled_reference_basis, "ONE_STEP_AHEAD_PRIOR_STATE")
+        self.assertIn("teacher-forced", res[1].calculation_provenance["modeled_reference_limitation"])
+        # Modeled hot spot must equal modeled top oil + modeled hot spot rise (no sensor leakage)
+        self.assertAlmostEqual(
+            res[1].modeled_hot_spot_temp_c.value,
+            res[1].modeled_top_oil_temp_c.value + res[1].modeled_hot_spot_rise_k.value,
+            places=9,
+        )
+
+    def test_02_valid_prior_state_populates_step_0_modeled_reference(self) -> None:
+        prior = ThermalStateResult(
+            is_computed=True,
+            timestamp=self.t0,
+            asset_id="TX-01",
+            top_oil_rise_k=Measurement(50.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0),
+            hot_spot_rise_k=Measurement(20.0, "K", EvidenceClassification.MODELED, MeasurementQuality.GOOD, self.t0),
+        )
+        res, _ = self._run(
+            [make_loading_record(1.0, self.t0)],
+            amb=[30.0],
+            oil=[92.0],
+            hs=[118.0],
+            prior=prior,
+        )
+        self.assertEqual(res[0].top_oil_temp_c.value, 92.0)
+        self.assertEqual(res[0].top_oil_temp_c.evidence, EvidenceClassification.MEASURED)
+        self.assertAlmostEqual(res[0].modeled_top_oil_temp_c.value, 80.0, places=9)
+        self.assertAlmostEqual(res[0].modeled_hot_spot_temp_c.value, 100.0, places=9)
+        self.assertEqual(res[0].modeled_reference_basis, "ONE_STEP_AHEAD_PRIOR_STATE")
+
+    def test_03_missing_ambient_invalid_params_quarantine_and_continuity_break(self) -> None:
+        # Missing ambient at step 1 -> modeled fields must be None
+        res_amb, _ = self._run(
+            [make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)],
+            amb=[30.0, None],
+            oil=[85.0, 90.0],
+            hs=[110.0, 115.0],
+        )
+        self.assertIsNone(res_amb[1].modeled_top_oil_temp_c)
+        self.assertIsNone(res_amb[1].modeled_hot_spot_temp_c)
+        self.assertIsNone(res_amb[1].modeled_reference_basis)
+
+        # Invalid/missing thermal parameters -> modeled fields must be None
+        res_nop, _ = self._run(
+            [make_loading_record(1.0, self.t0), make_loading_record(1.0, self.t1)],
+            amb=[30.0, 30.0],
+            oil=[85.0, 90.0],
+            hs=[110.0, 115.0],
+            params=None,
+        )
+        for s in res_nop:
+            self.assertIsNone(s.modeled_top_oil_temp_c)
+            self.assertIsNone(s.modeled_hot_spot_temp_c)
+            self.assertIsNone(s.modeled_reference_basis)
+
+        # Continuity break (gap > tol) -> post-gap step has NO modeled reference even with sensors
+        t_gap = self.t0 + timedelta(hours=5)
+        res_gap, _ = self._run(
+            [make_loading_record(1.0, self.t0), make_loading_record(1.0, t_gap)],
+            amb=[30.0, 30.0],
+            oil=[85.0, 90.0],
+            hs=[110.0, 115.0],
+            tol=3600.0,
+        )
+        self.assertIsNone(res_gap[1].modeled_top_oil_temp_c)
+        self.assertIsNone(res_gap[1].modeled_hot_spot_temp_c)
+        self.assertIsNone(res_gap[1].modeled_reference_basis)
+
+        # Quarantined overflow step -> modeled fields cleared to None
+        res_ov, _ = self._run(
+            [make_loading_record(1e200, self.t0), make_loading_record(1.0, self.t1)],
+            amb=[30.0, 30.0],
+            oil=[85.0, 90.0],
+            hs=[110.0, 115.0],
+        )
+        self.assertTrue(res_ov[0].is_thermal_quarantined)
+        self.assertIsNone(res_ov[0].modeled_top_oil_temp_c)
+        self.assertIsNone(res_ov[1].modeled_top_oil_temp_c)
+        self.assertIsNone(res_ov[1].modeled_reference_basis)
+
+    def test_04_no_additional_solver_pass(self) -> None:
+        from unittest.mock import patch
+        import scientific.thermal.engine as thermal_engine_mod
+
+        orig_solver = thermal_engine_mod.solve_exponential_recurrence
+        call_count = 0
+
+        def counting_solver(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return orig_solver(*args, **kwargs)
+
+        with patch.object(thermal_engine_mod, "solve_exponential_recurrence", side_effect=counting_solver):
+            res, _ = self._run(
+                [
+                    make_loading_record(1.0, self.t0),
+                    make_loading_record(1.1, self.t1),
+                    make_loading_record(0.9, self.t2),
+                ],
+                amb=[30.0, 31.0, 30.5],
+                oil=[85.0, 88.0, 86.0],
+                hs=[110.0, 114.0, 111.0],
+            )
+        # 3 samples -> 2 transitions * (top-oil + hot-spot) = exactly 4 solver calls (zero extra pass)
+        self.assertEqual(call_count, 4)
+        self.assertIsNotNone(res[1].modeled_top_oil_temp_c)
+        self.assertIsNotNone(res[2].modeled_hot_spot_temp_c)
+
+    def test_05_serialization_compatibility_with_modeled_fields(self) -> None:
+        import json
+        from scientific.contracts import ProvenanceMetadata, ScientificRunResult, ValidationSummary
+
+        res, _ = self._run(
+            [make_loading_record(1.0, self.t0), make_loading_record(1.1, self.t1)],
+            amb=[30.0, 31.0],
+            oil=[85.0, 90.0],
+            hs=[110.0, 115.0],
+        )
+        run = ScientificRunResult(
+            run_id="run-th-mod-01",
+            asset_id="TX-01",
+            time_window_start=self.t0,
+            time_window_end=self.t1,
+            pipeline_version="0.2.0-step1",
+            provenance=ProvenanceMetadata("0.2.0-step1", self.t1, "a" * 64, "TX-01"),
+            validation_summary=ValidationSummary(2, 2, 0, 0, 0, 0),
+            thermal_state=res[1],
+        )
+        d = run.to_dict()
+        json.dumps(d, allow_nan=False)
+        self.assertEqual(d["thermal_state"]["top_oil_temp_c"]["value"], 90.0)
+        self.assertEqual(d["thermal_state"]["top_oil_temp_c"]["evidence"], "MEASURED")
+        self.assertEqual(d["thermal_state"]["modeled_top_oil_temp_c"]["evidence"], "MODELED")
+        self.assertEqual(d["thermal_state"]["modeled_reference_basis"], "ONE_STEP_AHEAD_PRIOR_STATE")
+
+
 if __name__ == "__main__":
     unittest.main()

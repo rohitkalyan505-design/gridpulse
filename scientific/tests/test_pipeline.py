@@ -1344,6 +1344,59 @@ class TestDeterministicScientificPipeline(unittest.TestCase):
             )
         )
 
+    def test_26_nominal_interval_seconds_validation_and_compatibility(self) -> None:
+        cfg = self._base_config(asset_spec=self.spec, with_thermal=False)
+        payload = {
+            "asset_id": self.asset_id,
+            "nominal_interval_seconds": 900,
+            "records": [{"timestamp": self.t0.isoformat(), "readings": _make_readings(p=300.0, q=400.0)}],
+        }
+        res = run_scientific_pipeline(payload, cfg)
+        self.assertEqual(res.nominal_interval_seconds, 900.0)
+        self.assertEqual(res.to_dict()["nominal_interval_seconds"], 900.0)
+        json.dumps(res.to_dict(), allow_nan=False)
+        json.dumps(res.to_compact_dict(), allow_nan=False)
+
+        # Ingestion failure leaves nominal_interval_seconds None (never fabricated)
+        bad_res = run_scientific_pipeline(
+            {"asset_id": "", "nominal_interval_seconds": 900, "records": []},
+            cfg,
+        )
+        self.assertIsNone(bad_res.nominal_interval_seconds)
+        self.assertIsNone(bad_res.to_dict()["nominal_interval_seconds"])
+
+        # Asset mismatch still carries legitimate batch interval
+        mismatch_payload = {
+            "asset_id": "TX-OTHER-99",
+            "nominal_interval_seconds": 300,
+            "records": [{"timestamp": self.t0.isoformat(), "readings": _make_readings()}],
+        }
+        mismatch_res = run_scientific_pipeline(mismatch_payload, cfg)
+        self.assertEqual(mismatch_res.nominal_interval_seconds, 300.0)
+
+        # Direct constructor rejects invalid nominal_interval_seconds values
+        for bad_interval in (0, 0.0, -60.0, True, False, float("nan"), float("inf"), float("-inf"), 10**400):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_interval!r}"):
+                ScientificPipelineResult(
+                    run_id="run-int-test",
+                    asset_id=self.asset_id,
+                    time_window_start=self.t0,
+                    time_window_end=self.t0,
+                    pipeline_version="0.2.0-step1",
+                    provenance=None,
+                    validation_summary=None,
+                    nominal_interval_seconds=bad_interval,
+                )
+
+        # run_id and config_digest remain invariant across execution_timestamp shifts
+        cfg_later = ScientificPipelineConfig(
+            execution_timestamp=self.exec_ts + timedelta(hours=2),
+            asset_spec=self.spec,
+        )
+        res_later = run_scientific_pipeline(payload, cfg_later)
+        self.assertEqual(res.run_id, res_later.run_id)
+        self.assertEqual(res.config_digest, res_later.config_digest)
+
 
 if __name__ == "__main__":
     unittest.main()

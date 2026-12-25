@@ -1000,9 +1000,9 @@ class TestStage352LosslessSerialization(unittest.TestCase):
         round_tripped = json.loads(encoded)
         self.assertEqual(round_tripped["asset_id"], self.asset_id)
 
-        # 1. All 26 ThermalStateResult fields survive
+        # 1. All 31 ThermalStateResult fields survive (26 baseline + 5 Stage 4.4 modeled-reference fields)
         ts_fields = {f.name for f in fields(ThermalStateResult)}
-        self.assertEqual(len(ts_fields), 26)
+        self.assertEqual(len(ts_fields), 31)
         self.assertEqual(set(d["thermal_state"].keys()), ts_fields)
         self.assertEqual(d["thermal_state"]["timestamp"], self.t0.isoformat())
         self.assertEqual(d["thermal_state"]["asset_id"], self.asset_id)

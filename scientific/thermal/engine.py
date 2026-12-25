@@ -83,6 +83,13 @@ ERR_INVALID_CONTINUITY_TOLERANCE = "ERR_INVALID_CONTINUITY_TOLERANCE"
 WARN_THERMAL_SERIES_LENGTH_MISMATCH = "WARN_THERMAL_SERIES_LENGTH_MISMATCH"
 ERR_THERMAL_NUMERICAL_OVERFLOW = "ERR_THERMAL_NUMERICAL_OVERFLOW"
 
+MODELED_REFERENCE_BASIS_ONE_STEP = "ONE_STEP_AHEAD_PRIOR_STATE"
+MODELED_REFERENCE_LIMITATION = (
+    "The modeled reference is teacher-forced and one-step-ahead using prior thermal state. "
+    "Slow cumulative sensor-offset drift may therefore be damped. This reference is not "
+    "independent model validation."
+)
+
 _QUALITY_RANK: Dict[MeasurementQuality, int] = {
     MeasurementQuality.GOOD: 0,
     MeasurementQuality.SUSPECT: 1,
@@ -430,6 +437,8 @@ class ThermalCalculationEngine:
         # State tracking across steps
         delta_oil_prev: Optional[float] = None
         delta_hs_prev: Optional[float] = None
+        oil_from_prior_state: bool = False
+        hs_from_prior_state: bool = False
         prev_step_severed: bool = False
         prev_step_oil_quality: MeasurementQuality = MeasurementQuality.GOOD
         prev_step_hs_quality: MeasurementQuality = MeasurementQuality.GOOD
@@ -491,6 +500,8 @@ class ThermalCalculationEngine:
                 # Sever continuous thermal state across invalid timestamp sample.
                 delta_oil_prev = None
                 delta_hs_prev = None
+                oil_from_prior_state = False
+                hs_from_prior_state = False
                 prev_step_oil_quality = MeasurementQuality.GOOD
                 prev_step_hs_quality = MeasurementQuality.GOOD
                 prev_step_oil_evidence = EvidenceClassification.MODELED
@@ -703,6 +714,8 @@ class ThermalCalculationEngine:
                     prior = input_data.initial_prior_thermal_state
                     delta_oil_prev = None
                     delta_hs_prev = None
+                    oil_from_prior_state = False
+                    hs_from_prior_state = False
                     prev_step_oil_quality = MeasurementQuality.GOOD
                     prev_step_hs_quality = MeasurementQuality.GOOD
                     prev_step_oil_evidence = EvidenceClassification.MODELED
@@ -798,6 +811,8 @@ class ThermalCalculationEngine:
                         if prior_valid:
                             delta_oil_prev = float(prior.top_oil_rise_k.value)
                             delta_hs_prev = float(prior.hot_spot_rise_k.value)
+                            oil_from_prior_state = True
+                            hs_from_prior_state = True
                             prev_step_oil_quality = prior.top_oil_rise_k.quality
                             prev_step_hs_quality = prior.hot_spot_rise_k.quality
                             prev_step_oil_evidence = _modeled_output_evidence(prior.top_oil_rise_k.evidence)
@@ -838,6 +853,8 @@ class ThermalCalculationEngine:
                     # Post-gap/post-missing-load recovery: state was severed; re-init only from direct sensors
                     delta_oil_prev = None
                     delta_hs_prev = None
+                    oil_from_prior_state = False
+                    hs_from_prior_state = False
                     prev_step_oil_quality = MeasurementQuality.GOOD
                     prev_step_hs_quality = MeasurementQuality.GOOD
                     prev_step_oil_evidence = EvidenceClassification.MODELED
@@ -906,9 +923,76 @@ class ThermalCalculationEngine:
                     all_issues.append(init_issue)
 
             # ------------------------------------------------------------------
+            # 3.0 Capture Modeled-Only One-Step-Ahead Reference (Zero Extra Pass)
+            # ------------------------------------------------------------------
+            # Captured strictly from prior-state recurrence BEFORE measured sensor
+            # substitution. Never copies a k=0/post-gap direct sensor as modeled.
+            # Limitation: teacher-forced one-step-ahead using prior thermal state;
+            # slow cumulative sensor-offset drift may be damped.
+            step_numerical_error = oil_init_overflow_logged or hs_init_overflow_logged
+            modeled_top_oil_temp: Optional[Measurement[float]] = None
+            modeled_top_oil_rise: Optional[Measurement[float]] = None
+            modeled_hot_spot_temp: Optional[Measurement[float]] = None
+            modeled_hot_spot_rise: Optional[Measurement[float]] = None
+            if (
+                oil_from_prior_state
+                and delta_oil_prev is not None
+                and parameters_valid
+                and amb_meas is not None
+                and not is_gap
+                and not is_chronology_break
+                and not step_numerical_error
+            ):
+                m_oil_val = amb_meas.value + delta_oil_prev
+                if math.isfinite(delta_oil_prev) and math.isfinite(m_oil_val):
+                    m_oil_ev = _modeled_output_evidence(prev_step_oil_evidence)
+                    modeled_top_oil_rise = Measurement(
+                        value=delta_oil_prev,
+                        unit="K",
+                        evidence=m_oil_ev,
+                        quality=prev_step_oil_quality,
+                        timestamp=ts_k,
+                    )
+                    modeled_top_oil_temp = Measurement(
+                        value=m_oil_val,
+                        unit="degC",
+                        evidence=m_oil_ev,
+                        quality=prev_step_oil_quality,
+                        timestamp=ts_k,
+                    )
+            if (
+                hs_from_prior_state
+                and delta_hs_prev is not None
+                and parameters_valid
+                and modeled_top_oil_temp is not None
+                and not is_gap
+                and not is_chronology_break
+                and not step_numerical_error
+            ):
+                m_hs_val = modeled_top_oil_temp.value + delta_hs_prev
+                if math.isfinite(delta_hs_prev) and math.isfinite(m_hs_val):
+                    m_hs_q = _worst_quality(prev_step_hs_quality, modeled_top_oil_temp.quality)
+                    m_hs_ev = _modeled_output_evidence(
+                        _worst_evidence(prev_step_hs_evidence, modeled_top_oil_temp.evidence)
+                    )
+                    modeled_hot_spot_rise = Measurement(
+                        value=delta_hs_prev,
+                        unit="K",
+                        evidence=m_hs_ev,
+                        quality=m_hs_q,
+                        timestamp=ts_k,
+                    )
+                    modeled_hot_spot_temp = Measurement(
+                        value=m_hs_val,
+                        unit="degC",
+                        evidence=m_hs_ev,
+                        quality=m_hs_q,
+                        timestamp=ts_k,
+                    )
+
+            # ------------------------------------------------------------------
             # 3.1 Top-Oil Temperature and Rise Resolution
             # ------------------------------------------------------------------
-            step_numerical_error = oil_init_overflow_logged or hs_init_overflow_logged
             top_oil_temp: Optional[Measurement[float]] = None
             top_oil_rise: Optional[Measurement[float]] = None
 
@@ -1338,6 +1422,8 @@ class ThermalCalculationEngine:
 
                         delta_oil_prev = next_delta_oil
                         delta_hs_prev = next_delta_hs
+                        oil_from_prior_state = next_delta_oil is not None
+                        hs_from_prior_state = next_delta_hs is not None
                         prev_step_oil_quality = next_oil_quality
                         prev_step_hs_quality = next_hs_quality
                         prev_step_oil_evidence = next_oil_evidence
@@ -1359,6 +1445,8 @@ class ThermalCalculationEngine:
                         all_issues.append(num_issue)
                         delta_oil_prev = None
                         delta_hs_prev = None
+                        oil_from_prior_state = False
+                        hs_from_prior_state = False
                         prev_step_oil_quality = MeasurementQuality.GOOD
                         prev_step_hs_quality = MeasurementQuality.GOOD
                         prev_step_oil_evidence = EvidenceClassification.MODELED
@@ -1381,6 +1469,8 @@ class ThermalCalculationEngine:
                     # Continuity gap, chronology break, missing/invalid loading, numerical failure, or unvalidated parameters severs state
                     delta_oil_prev = None
                     delta_hs_prev = None
+                    oil_from_prior_state = False
+                    hs_from_prior_state = False
                     prev_step_oil_quality = MeasurementQuality.GOOD
                     prev_step_hs_quality = MeasurementQuality.GOOD
                     prev_step_oil_evidence = EvidenceClassification.MODELED
@@ -1455,6 +1545,20 @@ class ThermalCalculationEngine:
             if short_series_modeled_fallbacks:
                 provenance["short_series_modeled_fallbacks"] = list(short_series_modeled_fallbacks)
 
+            if step_numerical_error:
+                modeled_top_oil_temp = None
+                modeled_top_oil_rise = None
+                modeled_hot_spot_temp = None
+                modeled_hot_spot_rise = None
+            modeled_ref_basis: Optional[str] = (
+                MODELED_REFERENCE_BASIS_ONE_STEP
+                if (modeled_top_oil_temp is not None or modeled_hot_spot_temp is not None)
+                else None
+            )
+            if modeled_ref_basis is not None:
+                provenance["modeled_reference_basis"] = modeled_ref_basis
+                provenance["modeled_reference_limitation"] = MODELED_REFERENCE_LIMITATION
+
             step_res = ThermalStateResult(
                 is_computed=(top_oil_temp is not None or hot_spot_temp is not None or faa_meas is not None),
                 top_oil_temp_c=top_oil_temp,
@@ -1477,6 +1581,11 @@ class ThermalCalculationEngine:
                 is_thermal_quarantined=is_quarantined,
                 issues=step_issues,
                 calculation_provenance=provenance,
+                modeled_top_oil_temp_c=modeled_top_oil_temp,
+                modeled_top_oil_rise_k=modeled_top_oil_rise,
+                modeled_hot_spot_temp_c=modeled_hot_spot_temp,
+                modeled_hot_spot_rise_k=modeled_hot_spot_rise,
+                modeled_reference_basis=modeled_ref_basis,
             )
             step_results.append(step_res)
 
@@ -1655,6 +1764,11 @@ class ThermalCalculationEngine:
                 is_thermal_quarantined=sr.is_thermal_quarantined,
                 issues=sr.issues,
                 calculation_provenance=sr.calculation_provenance,
+                modeled_top_oil_temp_c=sr.modeled_top_oil_temp_c,
+                modeled_top_oil_rise_k=sr.modeled_top_oil_rise_k,
+                modeled_hot_spot_temp_c=sr.modeled_hot_spot_temp_c,
+                modeled_hot_spot_rise_k=sr.modeled_hot_spot_rise_k,
+                modeled_reference_basis=sr.modeled_reference_basis,
             )
             final_results.append(updated)
 
