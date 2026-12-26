@@ -2,12 +2,12 @@
 
 ## Status Demarcation
 
-- **CURRENT (Phase 1 & Phase 2 Steps 1–6)**: Development Foundation and Deterministic Scientific Engine Modules (hardened through Stage 3.6):
-  - Next.js 16 App Router, TypeScript, Tailwind CSS, shadcn/ui, Prettier, ESLint, Python 3.12 scientific virtual environment (`.venv`), repository scaffolding, and security baseline templates.
-  - Shared Scientific Contracts (`scientific/contracts/`), Raw Telemetry Ingestion Parser (`scientific/ingestion/`), Data Validation Engine (`scientific/validation/`), Deterministic Electrical Calculations (`scientific/features/calculations.py`, `engine.py`), Transformer Loading & Overload Analytics (`scientific/features/loading.py`), IEEE/IEC Thermal & Aging Engine (`scientific/thermal/`), and Phase Imbalance / Symmetrical Components / Derating Engine (`scientific/imbalance/`).
-- **PLANNED (Phase 2 Steps 7–8 & Pipeline Orchestration)**: Statistical anomaly detection (`scientific/anomaly/` currently contracts only), decision intelligence (`scientific/decisions/` currently contracts only), and end-to-end Steps 1–6 pipeline orchestration.
-- **PLANNED (Phase 3)**: Core Services & Infrastructure (Firebase Auth, Firestore asset graph, Supabase Storage client, Groq/Gemini synthesis, FastAPI service bridge, and application security hardening).
-- **FUTURE (Phase 4+)**: Customer Intelligence Interfaces (executive dashboards, high-resolution load profiles, automated utility reporting, enterprise DISCOM integrations, and field validation).
+- **CURRENT (Stage 5.9 — Local Foundation Implemented; Cloud Providers Unconfigured)**:
+  - Layer 1 (`scientific/`): Steps 1–7 scientific & anomaly engines (M1–M7), deterministic pipeline orchestrator, compact JSON serialization with `CRITICAL`-event pagination, **plus** Step 8 asset-agnostic `DecisionSupportEngine`, `TransformerRuleAdapter`, explicit `DecisionPolicyConfig`, categorical priorities (**J1**), opt-in `ScientificPipelineResult.decision_assessment`, and SHA-256 recommendation pagination.
+  - Layer 2 (`scientific/api/`, `lib/`, `services/`, `app/api/`): `ScientificServiceHandler` (optional FastAPI factory — `fastapi`/`uvicorn` not installed), immutable create-only + read-back-verified `AuditArtifactStore` adapters (local verified + Supabase REST adapter), RBAC, tenant isolation, HMAC session verification, fail-closed Firebase Admin boundary (`liveAuthReady=false`), non-persistent `InMemoryOperationalRepository`, controlled workflow lifecycle (`services/alerts/workflow.ts`), bounded Groq + Gemini grounded AI explanation layer with deterministic fallback, and integration boundary registry.
+  - Layer 3 (`app/`, `components/`): Next.js 16 operational pages (`/`, `/dashboard`, `/assets`, `/alerts`, `/login`) with server-component auth guards, state-aware workflow controls, light/navy/purple industrial theme, and zero fabricated customer data.
+- **UNCONFIGURED / FUTURE (Requires Credentials, Packages, or Field Data)**:
+  - Live Firebase Authentication & Firestore persistence (`firebase`/`firebase-admin` SDKs and `.env.local` credentials absent), live Supabase Storage verification, live Groq/Gemini API verification, FastAPI runtime serving, Vitest/Playwright suites, distributed rate limiting, real AMI/SCADA/CMMS connectors, M8 ML detectors, and calibrated field validation.
 
 ## Component Architecture
 
@@ -15,26 +15,26 @@
 ┌──────────────────────────────────────────────────────────────┐
 │                    Presentation Layer                        │
 │   Next.js 16 (React 19, TypeScript, Tailwind CSS, shadcn)    │
-│   [CURRENT: Scaffolding | PLANNED: UI / Dashboard]           │
+│   [CURRENT: Operational Pages | PLANNED: Charts/E2E]           │
 └──────────────┬───────────────────────────────┬───────────────┘
                │                               │
 ┌──────────────▼───────────────┐ ┌─────────────▼───────────────┐
 │     Authentication & Data    │ │      File Storage ONLY      │
 │   Firebase Auth & Firestore  │ │      Supabase Storage       │
-│         [PLANNED]            │ │          [PLANNED]          │
+│ [BOUNDARY: Unconfigured]     │ │ [ADAPTER: Unconfigured]     │
 └──────────────┬───────────────┘ └─────────────┬───────────────┘
                │                               │
 ┌──────────────▼───────────────────────────────▼───────────────┐
 │               Service Orchestration Layer                    │
 │   Next.js Server Actions & API Route Handlers                │
-│         [PLANNED]                                            │
+│  [CURRENT: API Routes + Workflow | In-Memory Store]          │
 └──────────────┬───────────────────────────────┬───────────────┘
                │                               │
 ┌──────────────▼───────────────┐ ┌─────────────▼───────────────┐
 │     Grounded AI Inference    │ │   Python Scientific Engine  │
 │         Groq & Gemini        │ │   NumPy, Pandas, SciPy,     │
 │   (Synthesis & Explanation)  │ │   scikit-learn (FastAPI)    │
-│         [PLANNED]            │ │   [CURRENT: Env | PLANNED]  │
+│[CURRENT: Groq+Gemini+Fallback]│ │[CURRENT: Local | Bridge Opt.]│
 └──────────────────────────────┘ └─────────────────────────────┘
 ```
 

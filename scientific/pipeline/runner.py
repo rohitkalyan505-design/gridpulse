@@ -188,16 +188,23 @@ def _compute_config_digest(config: ScientificPipelineConfig) -> str:
     Computes a deterministic SHA-256 hex digest covering every result-affecting
     field of ScientificPipelineConfig while explicitly excluding execution_timestamp.
 
-    Backward-compatibility guarantee (Stage 4.7):
-    When anomaly_config or anomaly_baseline_spec is None, those keys are omitted
+    Backward-compatibility guarantee (Stage 4.7 / Stage 5.4):
+    When optional anomaly or decision fields are None, those keys are omitted
     so historical config_digest and run_id values remain byte-for-byte identical.
     """
+    omittable_when_none = (
+        "anomaly_config",
+        "anomaly_baseline_spec",
+        "decision_policy",
+        "decision_operational_context",
+        "decision_tenant_id",
+    )
     result_affecting_fields = {
         f.name: _canonicalize_config_value(getattr(config, f.name))
         for f in fields(config)
         if f.name != "execution_timestamp"
         and not (
-            f.name in ("anomaly_config", "anomaly_baseline_spec")
+            f.name in omittable_when_none
             and getattr(config, f.name) is None
         )
     }
@@ -701,6 +708,8 @@ def run_scientific_pipeline(
     }
     if config.anomaly_config is not None:
         stage_status["anomaly"] = "PENDING"
+    if config.decision_policy is not None:
+        stage_status["decision_support"] = "PENDING"
 
     # 0. Canonical telemetry digest (raw telemetry only) & canonical config digest
     telemetry_digest, digest_issue = _compute_canonical_digest(raw_input)
@@ -722,6 +731,8 @@ def run_scientific_pipeline(
                 stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
             if config.anomaly_config is not None:
                 stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
+            if config.decision_policy is not None:
+                stage_status["decision_support"] = "SKIPPED_UPSTREAM_FAILED"
             return _fail_closed_result(
                 telemetry_digest=telemetry_digest,
                 config_digest=config_digest,
@@ -753,6 +764,8 @@ def run_scientific_pipeline(
             stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
         if config.anomaly_config is not None:
             stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
+        if config.decision_policy is not None:
+            stage_status["decision_support"] = "SKIPPED_UPSTREAM_FAILED"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -780,6 +793,8 @@ def run_scientific_pipeline(
             stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
         if config.anomaly_config is not None:
             stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
+        if config.decision_policy is not None:
+            stage_status["decision_support"] = "SKIPPED_UPSTREAM_FAILED"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -809,6 +824,8 @@ def run_scientific_pipeline(
                 stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
             if config.anomaly_config is not None:
                 stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
+            if config.decision_policy is not None:
+                stage_status["decision_support"] = "SKIPPED_UPSTREAM_FAILED"
             return _fail_closed_result(
                 telemetry_digest=telemetry_digest,
                 config_digest=config_digest,
@@ -856,6 +873,8 @@ def run_scientific_pipeline(
             stage_status[st] = "SKIPPED_UPSTREAM_FAILED"
         if config.anomaly_config is not None:
             stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
+        if config.decision_policy is not None:
+            stage_status["decision_support"] = "SKIPPED_UPSTREAM_FAILED"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -877,6 +896,8 @@ def run_scientific_pipeline(
             stage_status[st] = "SKIPPED_EMPTY_BATCH"
         if config.anomaly_config is not None:
             stage_status["anomaly"] = "SKIPPED_EMPTY_BATCH"
+        if config.decision_policy is not None:
+            stage_status["decision_support"] = "SKIPPED_EMPTY_BATCH"
         return _fail_closed_result(
             telemetry_digest=telemetry_digest,
             config_digest=config_digest,
@@ -1262,6 +1283,8 @@ def run_scientific_pipeline(
             ]
             final_stage_status = dict(stage_status)
             final_stage_status["anomaly"] = "SKIPPED_UPSTREAM_FAILED"
+            if config.decision_policy is not None:
+                final_stage_status["decision_support"] = "SKIPPED_UPSTREAM_FAILED"
             return ScientificPipelineResult(
                 run_id=pipeline_result.run_id,
                 asset_id=pipeline_result.asset_id,
@@ -1280,6 +1303,7 @@ def run_scientific_pipeline(
                 config_digest=pipeline_result.config_digest,
                 nominal_interval_seconds=pipeline_result.nominal_interval_seconds,
                 anomaly_assessment=None,
+                decision_assessment=None,
             )
 
         from scientific.anomaly.contracts import AnomalyDetectionInput
@@ -1295,7 +1319,7 @@ def run_scientific_pipeline(
         anomaly_result = TransformerAnomalyEngine().assess(anom_input)
         final_stage_status = dict(stage_status)
         final_stage_status["anomaly"] = anomaly_result.evaluation_status or "FAILED_CLOSED"
-        return ScientificPipelineResult(
+        pipeline_result = ScientificPipelineResult(
             run_id=pipeline_result.run_id,
             asset_id=pipeline_result.asset_id,
             time_window_start=pipeline_result.time_window_start,
@@ -1313,6 +1337,43 @@ def run_scientific_pipeline(
             config_digest=pipeline_result.config_digest,
             nominal_interval_seconds=pipeline_result.nominal_interval_seconds,
             anomaly_assessment=anomaly_result,
+        )
+
+    # 10. Optional Operational Decision Support (Stage 5.4) — consumes FULL pipeline + anomaly result
+    if config.decision_policy is not None:
+        from scientific.decisions.adapters.transformer import TransformerRuleAdapter
+        from scientific.decisions.contracts import DecisionAssessmentInput
+        from scientific.decisions.engine import DecisionSupportEngine
+
+        dec_input = DecisionAssessmentInput(
+            pipeline_result=pipeline_result,
+            policy=config.decision_policy,
+            asset_spec=config.asset_spec,
+            operational_context=config.decision_operational_context,
+            tenant_id=config.decision_tenant_id,
+        )
+        decision_result = DecisionSupportEngine(adapter=TransformerRuleAdapter()).assess(dec_input)
+        dec_stage_status = dict(pipeline_result.stage_status)
+        dec_stage_status["decision_support"] = decision_result.evaluation_status.value
+        return ScientificPipelineResult(
+            run_id=pipeline_result.run_id,
+            asset_id=pipeline_result.asset_id,
+            time_window_start=pipeline_result.time_window_start,
+            time_window_end=pipeline_result.time_window_end,
+            pipeline_version=pipeline_result.pipeline_version,
+            provenance=pipeline_result.provenance,
+            validation_summary=pipeline_result.validation_summary,
+            electrical_features=pipeline_result.electrical_features,
+            record_loadings=pipeline_result.record_loadings,
+            batch_loading=pipeline_result.batch_loading,
+            phase_imbalances=pipeline_result.phase_imbalances,
+            thermal_states=pipeline_result.thermal_states,
+            issues=pipeline_result.issues,
+            stage_status=dec_stage_status,
+            config_digest=pipeline_result.config_digest,
+            nominal_interval_seconds=pipeline_result.nominal_interval_seconds,
+            anomaly_assessment=pipeline_result.anomaly_assessment,
+            decision_assessment=decision_result,
         )
 
     return pipeline_result

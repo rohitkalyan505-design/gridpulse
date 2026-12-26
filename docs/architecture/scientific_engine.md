@@ -1,8 +1,8 @@
 # GridPulse Scientific Engine Architecture & Contracts
 
-## Status: Phase 2 — Steps 1–7 Implemented (Step 8 Contracts Only)
+## Status: Phase 2 Complete — Steps 1–8 Implemented Locally (Stage 5.9 Hardened)
 
-This document defines the architectural specifications, shared contracts, and operational invariants for the GridPulse Python Scientific Engine. Steps 1–7 (contracts, ingestion, validation, electrical calculations, loading analytics, thermal modeling, phase imbalance, deterministic pipeline orchestration, and anomaly detection M1–M7) are implemented; Step 8 (`decisions/`) contains contract definitions only.
+This document defines the architectural specifications, shared contracts, and operational invariants for the GridPulse Python Scientific Engine. Steps 1–8 (contracts, ingestion, validation, electrical calculations, loading analytics, thermal modeling, phase imbalance, deterministic pipeline orchestration, anomaly detection M1–M7, and deterministic decision support with `TransformerRuleAdapter`) are implemented locally. Live cloud auth/persistence/integrations remain unconfigured.
 
 ---
 
@@ -41,7 +41,7 @@ The GridPulse Scientific Engine is an isolated, deterministic numerical computin
 │     ↓                                                                  │
 │   Structured Scientific Results                                        │
 └───────────────────────────────────┬────────────────────────────────────┘
-                                    │ Emits ScientificRunResult (Immutable)
+                                    │ Emits ScientificPipelineResult (Immutable)
                                     ▼
 ┌────────────────────────────────────────────────────────────────────────┐
 │                     Grounded AI Synthesis Layer                        │
@@ -53,7 +53,7 @@ The GridPulse Scientific Engine is an isolated, deterministic numerical computin
 
 1. **Zero External I/O**: The scientific engine performs no network calls, HTTP requests, database transactions, or cloud blob interactions.
 2. **Zero LLM Dependency**: The engine does not call Groq, Gemini, or any LLM. All engineering derivations are deterministic mathematical and physical formulations.
-3. **Module Boundaries**: Deterministic domain engines live in `ingestion/`, `validation/`, `features/`, `thermal/`, and `imbalance/`. Statistical anomaly detection (`anomaly/`) and decision intelligence (`decisions/`) remain deferred beyond Step 6 (contracts only).
+3. **Module Boundaries**: Deterministic domain engines live in `ingestion/`, `validation/`, `features/`, `thermal/`, and `imbalance/`. Deterministic pipeline orchestration lives in `pipeline/`. Anomaly detection M1–M7 lives in `anomaly/`. Asset-agnostic decision support + `TransformerRuleAdapter` live in `decisions/` (categorical priority bands only per J1 — zero ML/LLMs inside `scientific/`). Optional HTTP bridge lives in `api/` (`fastapi`/`uvicorn` not installed).
 
 ---
 
@@ -68,7 +68,7 @@ The execution sequence within the scientific engine follows a strict linear phys
 5. **Thermal Analysis**: Ambient temperature coupling, top-oil rise, and winding hot-spot differential tracking in `thermal/`.
 6. **Phase Imbalance**: Symmetrical component transformation, negative-sequence/zero-sequence ratios (VUF, PVUR, CUF), and neutral current estimation in `imbalance/`.
 7. **Anomaly Detection**: Statistical deviation tracking, baseline distribution profiling, and multivariate outlier detection in `anomaly/`.
-8. **Decision Intelligence**: Deterministic Health Index (DHI), operating risk classification, and prioritized maintenance guidance in `decisions/`.
+8. **Decision Intelligence (Stage 5)**: Asset-agnostic deterministic recommendation core + `TransformerRuleAdapter` using categorical priority bands (`INFO`, `LOW`, `MEDIUM`, `HIGH`, `URGENT`), explicit `DecisionPolicyConfig`, evidence/quality gates, and human-review requirements in `decisions/` (no `0–100` Health Index, failure probabilities, or RUL per Decision J1).
 9. **Structured Scientific Results**: Comprehensive immutable container (`ScientificRunResult`) encapsulating all outputs, issues, and provenance.
 
 ---
@@ -271,7 +271,7 @@ Citing an engineering standard (e.g., `IEEE C57.91-2011`, `IEC 60076-7:2018`) do
 | `scientific/thermal/`    | IEEE/IEC thermal differential modeling, hot-spot and loss-of-life analysis. | `ThermalStateResult`                                   |
 | `scientific/imbalance/`  | Symmetrical component unbalance (VUF, PVUR, CUF) and neutral current.       | `PhaseImbalanceResult`                                 |
 | `scientific/anomaly/`    | Statistical baseline learning, time-series drift, and outlier detection.    | `AnomalyAssessmentResult`                              |
-| `scientific/decisions/`  | Deterministic Health Index, operating risk classification, and guidance.    | `AssetDecisionResult`                                  |
+| `scientific/decisions/`  | Asset-agnostic decision core + `TransformerRuleAdapter` (categorical bands, J1–J5). | `DecisionAssessmentResult` (legacy `AssetDecisionResult` preserved) |
 | `scientific/tests/`      | Unit tests, physical conservation law tests, and contract verification.     | Automated Test Suite                                   |
 | `scientific/contracts/`  | **Single source of truth** for all shared data types and schemas.           | Shared Contracts Library                               |
 
@@ -295,7 +295,7 @@ Citing an engineering standard (e.g., `IEEE C57.91-2011`, `IEC 60076-7:2018`) do
 ### Digest & Run-Identity Contract
 
 - **`telemetry_digest`** (`ProvenanceMetadata.telemetry_digest`): SHA-256 hex digest of the **exact caller-supplied input representation** serialized canonically via `_to_json_compatible`. A raw dictionary payload and a semantically equivalent pre-parsed `RawTelemetryBatch` dataclass may therefore produce different `telemetry_digest` and `run_id` values.
-- **`config_digest`** (`ScientificPipelineResult.config_digest`): SHA-256 hex digest over all result-affecting fields of `ScientificPipelineConfig` (excluding `execution_timestamp`), with unambiguous type-tagged mapping keys and strict-UTC datetime normalization. When `anomaly_config` or `anomaly_baseline_spec` is `None`, those keys are omitted so historical digests and `run_id` values remain unchanged.
+- **`config_digest`** (`ScientificPipelineResult.config_digest`): SHA-256 hex digest over all result-affecting fields of `ScientificPipelineConfig` (excluding `execution_timestamp`), with unambiguous type-tagged mapping keys and strict-UTC datetime normalization. When `anomaly_config`, `anomaly_baseline_spec`, `decision_policy`, `decision_operational_context`, or `decision_tenant_id` is `None`, those keys are omitted so historical digests and `run_id` values remain byte-for-byte identical.
 - **`run_id`** (`ScientificPipelineResult.run_id`): Deterministic `run-<sha256[:24]>` derived from `(telemetry_digest, config_digest, asset_id, pipeline_version, time_window_start, time_window_end)`. `execution_timestamp` is excluded so repeated executions with identical inputs and configuration yield identical `run_id` values.
 
 ---
@@ -325,4 +325,5 @@ Citing an engineering standard (e.g., `IEEE C57.91-2011`, `IEC 60076-7:2018`) do
   - `PhysicalBoundaryRule` (Step 2 validation contract) is intentionally decoupled from `M2_RATE_OF_CHANGE` `RateLimitRule` (explicit caller-configured behavioral rate-of-change screening) so physical data-quality boundaries are never silently inherited as behavioral anomaly thresholds.
   - Teacher-forced one-step-ahead thermal modeled references may damp slow cumulative sensor-offset drift and are not independent model validation.
   - Harmonic distortion power is unmetered, so `S_meas != S_calc` does not unambiguously prove meter or transformer failure.
+  - **M7 `evaluated_samples` accounting note:** In `DriftDetector.evaluate()`, `evaluated_samples` increments with `len(valid_pts)` after `min_drift_samples` and `min_elapsed_hours` checks pass. If duplicate UTC timestamps cause Theil–Sen/Mann–Kendall to be skipped (`WARN_DUPLICATE_DRIFT_TIMESTAMPS`) and no Page–Hinkley check is configured, `evaluated_samples` still reflects the `GOOD` samples inspected prior to the duplicate-timestamp rejection rather than `0` (evaluation status is properly `PARTIAL`, `drift_detected=False`, and the skip reason is explicit).
   - Machine learning detectors (M8), site-local timezone bucketing, DGA/chemical diagnostics, field calibration, customer deployment validation, and autonomous control remain deferred / out of scope.

@@ -1,8 +1,11 @@
 # ==============================================================================
 # GridPulse — Scientific Engine Dependencies
 # ==============================================================================
-# Phase 2 scientific runtime specification (Steps 1–6 implemented).
-# Note: Production dependency pinning/locking is managed separately.
+# Phase 2–5 scientific runtime specification (Steps 1–8 implemented locally).
+# Core scientific engine runs on Python 3.12 stdlib + the scientific packages below
+# (numpy, pandas, scipy, scikit-learn installed in .venv).
+# Optional HTTP bridge extras (NOT installed in base environment): fastapi, pydantic, uvicorn.
+# Production dependency pinning/locking is managed separately.
 # ==============================================================================
 
 # Core numerical computing & array operations

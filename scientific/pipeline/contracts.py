@@ -244,6 +244,9 @@ class ScientificPipelineConfig:
     assumptions_applied: List[EngineeringAssumption] = field(default_factory=list)
     anomaly_config: Optional[Any] = None
     anomaly_baseline_spec: Optional[Any] = None
+    decision_policy: Optional[Any] = None
+    decision_operational_context: Optional[Any] = None
+    decision_tenant_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         _validate_strict_utc_timestamp(self.execution_timestamp, "execution_timestamp")
@@ -267,6 +270,38 @@ class ScientificPipelineConfig:
                 raise ValueError(
                     "anomaly_baseline_spec requires anomaly_config to be supplied; "
                     "a baseline specification cannot be attached when anomaly detection is disabled."
+                )
+        if self.decision_policy is not None:
+            from scientific.decisions.contracts import DecisionPolicyConfig
+            if not isinstance(self.decision_policy, DecisionPolicyConfig):
+                raise TypeError(
+                    f"decision_policy must be a DecisionPolicyConfig instance or None, "
+                    f"got {type(self.decision_policy).__name__}."
+                )
+        if self.decision_operational_context is not None:
+            from scientific.decisions.contracts import OperationalContext
+            if not isinstance(self.decision_operational_context, OperationalContext):
+                raise TypeError(
+                    f"decision_operational_context must be an OperationalContext instance or None, "
+                    f"got {type(self.decision_operational_context).__name__}."
+                )
+            if self.decision_policy is None:
+                raise ValueError(
+                    "decision_operational_context requires decision_policy to be supplied; "
+                    "operational context cannot be attached when decision support is disabled (J3)."
+                )
+        if self.decision_tenant_id is not None:
+            if (
+                not isinstance(self.decision_tenant_id, str)
+                or not self.decision_tenant_id
+                or self.decision_tenant_id != self.decision_tenant_id.strip()
+            ):
+                raise ValueError(
+                    f"decision_tenant_id must be a non-empty trimmed string or None, got {self.decision_tenant_id!r}."
+                )
+            if self.decision_policy is None:
+                raise ValueError(
+                    "decision_tenant_id requires decision_policy to be supplied."
                 )
 
 
@@ -297,6 +332,7 @@ class ScientificPipelineResult:
     config_digest: Optional[str] = None
     nominal_interval_seconds: Optional[float] = None
     anomaly_assessment: Optional[AnomalyAssessmentResult] = None
+    decision_assessment: Optional[Any] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, str) or not self.run_id.strip():
@@ -370,6 +406,7 @@ class ScientificPipelineResult:
             "phase_imbalances": _to_json_compatible(self.phase_imbalances),
             "thermal_states": _to_json_compatible(self.thermal_states),
             "anomaly_assessment": _to_json_compatible(self.anomaly_assessment),
+            "decision_assessment": _to_json_compatible(self.decision_assessment),
             "issues": [_serialize_issue(issue) for issue in self.issues],
         }
 
@@ -380,6 +417,9 @@ class ScientificPipelineResult:
         anomaly_critical_page_size: Optional[int] = None,
         anomaly_critical_max_page_bytes: Optional[int] = None,
         anomaly_critical_page_index: int = 0,
+        decision_page_size: Optional[int] = None,
+        decision_max_page_bytes: Optional[int] = None,
+        decision_page_index: int = 0,
         audit_artifact_ref: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
@@ -543,6 +583,17 @@ class ScientificPipelineResult:
                 audit_artifact_ref=audit_artifact_ref,
             )
 
+        compact_decision: Optional[Dict[str, Any]] = None
+        if self.decision_assessment is not None:
+            from scientific.decisions.serialization import serialize_compact_decision_assessment
+            compact_decision = serialize_compact_decision_assessment(
+                self.decision_assessment,
+                page_size=decision_page_size,
+                max_page_bytes=decision_max_page_bytes,
+                page_index=decision_page_index,
+                audit_artifact_ref=audit_artifact_ref,
+            )
+
         omissions = [
             "measurement.metadata",
             "measurement.sensor_id",
@@ -556,6 +607,11 @@ class ScientificPipelineResult:
         if compact_anomaly is not None:
             for item in compact_anomaly.get("omissions", []):
                 tag = f"anomaly.{item}"
+                if tag not in omissions:
+                    omissions.append(tag)
+        if compact_decision is not None:
+            for item in compact_decision.get("omissions", []):
+                tag = f"decision.{item}"
                 if tag not in omissions:
                     omissions.append(tag)
 
@@ -589,6 +645,7 @@ class ScientificPipelineResult:
             ),
             "batch_loading": compact_batch_loading,
             "anomaly_assessment": compact_anomaly,
+            "decision_assessment": compact_decision,
             "record_count": len(compact_records),
             "records": compact_records,
             "issue_counts": issue_counts,

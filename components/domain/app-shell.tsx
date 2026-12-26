@@ -1,0 +1,89 @@
+'use client';
+
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
+import React from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Cpu,
+  LayoutDashboard,
+  Lock,
+  ShieldCheck,
+} from 'lucide-react';
+
+const NAV_ITEMS = [
+  { href: '/', label: 'Platform Status', icon: Activity },
+  { href: '/dashboard', label: 'Operational Overview', icon: LayoutDashboard },
+  { href: '/assets', label: 'Assets', icon: Cpu },
+  { href: '/alerts', label: 'Recommendations', icon: AlertTriangle },
+  { href: '/login', label: 'Authentication', icon: Lock },
+];
+
+export function AppShell({
+  title,
+  subtitle,
+  children,
+}: {
+  title: string;
+  subtitle: string;
+  children: React.ReactNode;
+}) {
+  const pathname = usePathname();
+
+  return (
+    <div className="min-h-screen flex flex-col lg:flex-row bg-[#f5f7fb] text-[#0e1f3d]">
+      <aside className="w-full lg:w-64 shrink-0 bg-[#0e1f3d] text-[#f4f6fb] flex flex-col border-b lg:border-b-0 lg:border-r border-[#1e335c]">
+        <div className="px-6 py-5 border-b border-[#1e335c]">
+          <div className="flex items-center gap-2.5">
+            <div className="h-8 w-8 rounded-lg bg-[#6347f5] flex items-center justify-center">
+              <ShieldCheck className="h-4 w-4 text-white" />
+            </div>
+            <div>
+              <p className="text-sm font-semibold tracking-tight leading-none">GridPulse</p>
+              <p className="text-[11px] text-[#a9b8d4] mt-1">DAIL · Decision Support</p>
+            </div>
+          </div>
+        </div>
+        <nav className="p-3 flex lg:flex-col gap-1 overflow-x-auto">
+          {NAV_ITEMS.map((item) => {
+            const active = pathname === item.href;
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium whitespace-nowrap transition-colors ${
+                  active
+                    ? 'bg-[#6347f5] text-white'
+                    : 'text-[#c9d4e8] hover:bg-[#1a2f57] hover:text-white'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {item.label}
+              </Link>
+            );
+          })}
+        </nav>
+        <div className="mt-auto hidden lg:block px-5 py-4 border-t border-[#1e335c] text-[11px] leading-relaxed text-[#a9b8d4]">
+          Decision-support software only. No autonomous electrical switching, protection
+          control, or confirmed fault diagnosis without qualified engineer review.
+        </div>
+      </aside>
+
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="bg-white border-b border-[#dde3ee] px-6 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-[#0e1f3d]">{title}</h1>
+            <p className="text-sm text-[#52607a] mt-0.5">{subtitle}</p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 self-start sm:self-auto rounded-full border border-[#dde3ee] bg-[#f5f7fb] px-3 py-1 text-xs font-medium text-[#0e1f3d]">
+            <span className="h-2 w-2 rounded-full bg-[#6347f5]" />
+            Human review required
+          </span>
+        </header>
+        <main className="flex-1 p-6 max-w-7xl w-full mx-auto space-y-6">{children}</main>
+      </div>
+    </div>
+  );
+}

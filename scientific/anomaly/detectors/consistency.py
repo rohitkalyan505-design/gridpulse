@@ -131,8 +131,34 @@ class ElectricalConsistencyDetector(AnomalyDetector):
                     rv = rel_diff / m3_cfg.s_rel_tolerance_ratio
                     score_val = rv if (score_val is None or rv > score_val) else score_val
 
-                obs_m = Measurement(value=sm_kva, unit="kVA", evidence=sm.evidence, quality=sm.quality, timestamp=sm.timestamp)
-                ref_m = Measurement(value=sc_kva, unit="kVA", evidence=sc.evidence, quality=sc.quality, timestamp=sc.timestamp)
+                sm_meta = {
+                    k: v
+                    for k, v in sm.metadata.items()
+                    if k in ("source_measurement_ref", "source_ref", "source_id", "derived_from_sensor_ids")
+                }
+                sc_meta = {
+                    k: v
+                    for k, v in sc.metadata.items()
+                    if k in ("source_measurement_ref", "source_ref", "source_id", "derived_from_sensor_ids")
+                }
+                obs_m = Measurement(
+                    value=sm_kva,
+                    unit="kVA",
+                    evidence=sm.evidence,
+                    quality=sm.quality,
+                    timestamp=sm.timestamp,
+                    sensor_id=sm.sensor_id,
+                    metadata=sm_meta,
+                )
+                ref_m = Measurement(
+                    value=sc_kva,
+                    unit="kVA",
+                    evidence=sc.evidence,
+                    quality=sc.quality,
+                    timestamp=sc.timestamp,
+                    sensor_id=sc.sensor_id,
+                    metadata=sc_meta,
+                )
                 score_m = (
                     build_ratio_score(
                         score_val,

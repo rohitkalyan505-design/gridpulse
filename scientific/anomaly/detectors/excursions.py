@@ -247,12 +247,21 @@ class ExcursionPersistenceDetector(AnomalyDetector):
                         if ref_v is not None
                         else None
                     )
+                    # Stage 5.11: Preserve genuine upstream sensor_id / provenance metadata only
+                    # (never fabricate synthetic identifiers).
+                    prov_meta = {
+                        k: v
+                        for k, v in meas.metadata.items()
+                        if k in ("source_measurement_ref", "source_ref", "source_id", "derived_from_sensor_ids")
+                    }
                     obs_m = Measurement(
                         value=float(val_v),
                         unit="V",
                         evidence=meas.evidence,
                         quality=meas.quality,
                         timestamp=meas.timestamp,
+                        sensor_id=meas.sensor_id,
+                        metadata=prov_meta,
                     )
                     obs_list.append(
                         PointObservation(

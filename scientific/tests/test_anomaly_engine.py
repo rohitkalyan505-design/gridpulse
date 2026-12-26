@@ -734,17 +734,62 @@ class TestAuditRemediationFA1ToFA9(unittest.TestCase):
                 anomaly_baseline_spec=self._bl(),
             )
 
-        # Both None -> historical digest identical
+        # L-04: Verify exact frozen pre-4.7 field tuple AND byte-for-byte pinned historical digests
+        # (no decision fields = 12a91a84..., anomaly only = 6059c4c0... verified against commit 6a18d1f).
+        FROZEN_PRE_47_FIELDS = (
+            "asset_spec",
+            "validation_config",
+            "strict_parsing",
+            "max_gap_seconds",
+            "thermal_config",
+            "imbalance_config",
+            "pipeline_version",
+            "standards_referenced",
+            "assumptions_applied",
+        )
         c_none = ScientificPipelineConfig(execution_timestamp=self.t0, asset_spec=self.spec)
         hist_fields = {
-            f.name: _canonicalize_config_value(getattr(c_none, f.name))
-            for f in dc_fields(c_none)
-            if f.name not in ("execution_timestamp", "anomaly_config", "anomaly_baseline_spec")
+            name: _canonicalize_config_value(getattr(c_none, name))
+            for name in FROZEN_PRE_47_FIELDS
         }
         hist_digest = hashlib.sha256(
             json.dumps(hist_fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         ).hexdigest()
         self.assertEqual(_compute_config_digest(c_none), hist_digest)
+
+        # Also assert explicit pinned baseline digests for TX-AUDIT fixture from commit 6a18d1f
+        from scientific.anomaly.contracts import ExcursionDetectorConfig
+        from scientific.contracts.enums import CoolingType, InsulationClass, WindingMaterial
+        from scientific.contracts.asset import TransformerAssetSpec
+        audit_spec = TransformerAssetSpec(
+            asset_id="TX-AUDIT",
+            rated_power_kva=500.0,
+            primary_voltage_v=11000.0,
+            secondary_voltage_v=415.0,
+            rated_frequency_hz=50.0,
+            phases=3,
+            cooling_type=CoolingType.ONAN,
+            winding_material=WindingMaterial.COPPER,
+            insulation_class=InsulationClass.CLASS_A_105,
+        )
+        audit_t0 = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
+        audit_no_dec = ScientificPipelineConfig(execution_timestamp=audit_t0, asset_spec=audit_spec)
+        self.assertEqual(
+            _compute_config_digest(audit_no_dec),
+            "12a91a84e35b2cb5bd8f6ca8b649f27a96fe8a3d52bbcd6d88c3aa542da5fdd5",
+        )
+        audit_anom = ScientificPipelineConfig(
+            execution_timestamp=audit_t0,
+            asset_spec=audit_spec,
+            anomaly_config=AnomalyDetectionConfig(
+                enable_m1_excursions=True,
+                m1_config=ExcursionDetectorConfig(min_consecutive_samples=1),
+            ),
+        )
+        self.assertEqual(
+            _compute_config_digest(audit_anom),
+            "6059c4c0d16b531ff4bdb75dd2ae7e6c0be934603c0846f8a38e637892918c1a",
+        )
 
         # Anomaly config only and both supplied -> valid and distinct digests
         c_anom = ScientificPipelineConfig(

@@ -162,7 +162,7 @@ gridpulse/
 │   ├── thermal/              # IEEE/IEC transformer thermal & loss-of-life models
 │   ├── imbalance/            # Symmetrical component & phase imbalance calculations
 │   ├── anomaly/              # Statistical drift and anomaly detection algorithms
-│   ├── decisions/            # Deterministic asset health indexing & decision logic
+│   ├── decisions/            # Asset-agnostic decision core + TransformerRuleAdapter (J1–J5)
 │   ├── tests/                # Scientific validation and numerical unit tests
 │   └── requirements.txt      # Pinned scientific Python dependencies
 ├── tests/                    # Application-level automated tests
@@ -194,22 +194,19 @@ gridpulse/
 
 ## 6. Current Development Status
 
-**Current Phase: Phase 2 — Deterministic Scientific Engine (Steps 1–6 Implemented & Hardened)**
+**Current Phase: Stage 5.9 — Scientific Steps 1–8 & Local Operational Foundation Implemented (Cloud Providers Unconfigured)**
 
 - **Implemented Foundation**:
   - Next.js 16 + TypeScript + Tailwind CSS scaffolding, shadcn/ui (Base UI + Nova preset), ESLint, and Prettier configured and passing.
   - Python 3.12 scientific virtual environment (`.venv`) configured with NumPy, Pandas, SciPy, and scikit-learn.
   - Repository structure, `.gitignore`, and `.env.example` templates established.
-- **Implemented Scientific Engine Modules (Steps 1–6)**:
+- **Implemented Locally (Steps 1–8 & Stage 5 Foundation)**:
   - Shared immutable contracts, evidence/quality enums, canonical unit registry, and lossless JSON result serialization (`scientific/contracts/`).
-  - Raw telemetry ingestion parser (`scientific/ingestion/`).
-  - Telemetry data validation engine (`scientific/validation/`).
-  - Deterministic electrical calculations (`scientific/features/calculations.py`, `engine.py`).
-  - Transformer loading and overload analytics (`scientific/features/loading.py`).
-  - IEEE/IEC transformer thermal and insulation-aging engine (`scientific/thermal/`).
-  - Phase imbalance, symmetrical components, and evidence-grounded derating engine (`scientific/imbalance/`).
-- **Not Yet Implemented / Planned**:
-  - End-to-end Steps 1–6 pipeline orchestrator.
-  - Phase 2 Step 7 (statistical anomaly detection) and Step 8 (decision intelligence) — currently contract definitions only.
-  - Backend/API/cloud integrations (FastAPI service bridge, Firebase Auth, Firestore, Supabase Storage, Groq/Gemini synthesis).
-  - Product UI dashboards, application-level automated test suites (Vitest/Playwright), production deployment, and external customer/field validation.
+  - Raw telemetry ingestion (`scientific/ingestion/`), validation (`scientific/validation/`), electrical calculations & loading (`scientific/features/`), IEEE/IEC thermal modeling (`scientific/thermal/`), and phase imbalance (`scientific/imbalance/`).
+  - End-to-end deterministic pipeline orchestrator with run IDs, config digests, and compact serialization (`scientific/pipeline/`).
+  - Anomaly detection engine M1–M7 (`scientific/anomaly/`).
+  - Asset-agnostic `DecisionSupportEngine`, `TransformerRuleAdapter` (categorical bands only per J1 — no Health Index), opt-in `ScientificPipelineResult.decision_assessment`, and SHA-256 recommendation pagination (`scientific/decisions/`).
+  - Local `ScientificServiceHandler` & immutable create-only `AuditArtifactStore` adapters (`scientific/api/`), RBAC/tenant isolation/HMAC session guard (`lib/`), controlled workflow lifecycle (`services/alerts/workflow.ts`), bounded Groq + Gemini grounded AI explanation layer (`services/ai/explanation.ts`), and operational UI pages (`/`, `/dashboard`, `/assets`, `/alerts`, `/login`).
+- **Unconfigured / Pending Before Pilot or Production**:
+  - Live Firebase Authentication & Firestore persistence (`firebase`/`firebase-admin` SDKs absent; `liveAuthReady=false`; `gridpulse-dev` is accepted once real credentials are supplied).
+  - Live Supabase Storage credentials & upload verification, `fastapi`/`uvicorn` runtime serving, live Groq/Gemini verification, Vitest/Playwright suites, distributed rate limiting, external AMI/SCADA/CMMS connectors, and calibrated field validation.
