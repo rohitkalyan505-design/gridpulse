@@ -12,7 +12,16 @@ import hmac
 import json
 from typing import Any, Dict, Optional, Tuple
 
-from scientific.anomaly.contracts import AnomalyDetectionConfig, TelemetryIntegrityConfig
+from scientific.anomaly.contracts import (
+    AnomalyDetectionConfig,
+    ConsistencyDetectorConfig,
+    DriftDetectorConfig,
+    ExcursionDetectorConfig,
+    RateLimitRule,
+    RateOfChangeDetectorConfig,
+    TelemetryIntegrityConfig,
+    ThermalResidualConfig,
+)
 from scientific.anomaly.serialization import AuditArtifactStore
 from scientific.api.storage import (
     StorageConflictError,
@@ -41,7 +50,142 @@ _ALLOWED_OP_CTX_KEYS = frozenset({
     "is_synthetic",
 })
 
-_ALLOWED_ANOMALY_MODES = frozenset({"m5_integrity_only"})
+_ALLOWED_ANOMALY_MODES = frozenset({"m5_integrity_only", "configured_detectors"})
+
+
+def _parse_optional_anomaly_config(
+    body: Dict[str, Any],
+) -> Tuple[Optional[AnomalyDetectionConfig], str, Tuple[str, ...]]:
+    """Parses explicit anomaly detection configuration without silently claiming full M1-M7."""
+    anomaly_mode = body.get("anomaly_mode", "m5_integrity_only")
+    if not isinstance(anomaly_mode, str) or anomaly_mode not in _ALLOWED_ANOMALY_MODES:
+        raise ServiceValidationError(
+            f"Unsupported anomaly_mode {anomaly_mode!r}. Supported modes: "
+            f"{sorted(_ALLOWED_ANOMALY_MODES)}."
+        )
+    if anomaly_mode == "m5_integrity_only":
+        if "anomaly_config" in body and body["anomaly_config"] is not None:
+            raise ServiceValidationError(
+                "anomaly_config must be omitted or null when anomaly_mode='m5_integrity_only'. "
+                "Use anomaly_mode='configured_detectors' to supply custom detector configuration."
+            )
+        return (
+            AnomalyDetectionConfig(
+                enable_m5_telemetry_integrity=True,
+                m5_config=TelemetryIntegrityConfig(),
+            ),
+            "M5_TELEMETRY_INTEGRITY_ONLY",
+            ("M5_TELEMETRY_INTEGRITY",),
+        )
+
+    raw_cfg = body.get("anomaly_config")
+    if not isinstance(raw_cfg, dict):
+        raise ServiceValidationError(
+            "anomaly_config object is required when anomaly_mode='configured_detectors'."
+        )
+    allowed_keys = {
+        "enable_m1_excursions",
+        "enable_m2_rate_of_change",
+        "enable_m3_consistency",
+        "enable_m4_thermal_residual",
+        "enable_m5_telemetry_integrity",
+        "enable_m7_drift",
+        "include_suspect_in_monitoring",
+        "m1_config",
+        "m2_config",
+        "m3_config",
+        "m4_config",
+        "m5_config",
+        "m7_config",
+    }
+    unknown = sorted(set(raw_cfg.keys()) - allowed_keys)
+    if unknown:
+        raise ServiceValidationError(
+            f"Unsupported anomaly_config field(s): {', '.join(unknown)}."
+        )
+
+    en_m1 = _require_strict_bool(raw_cfg, "enable_m1_excursions", default=False)
+    en_m2 = _require_strict_bool(raw_cfg, "enable_m2_rate_of_change", default=False)
+    en_m3 = _require_strict_bool(raw_cfg, "enable_m3_consistency", default=False)
+    en_m4 = _require_strict_bool(raw_cfg, "enable_m4_thermal_residual", default=False)
+    en_m5 = _require_strict_bool(raw_cfg, "enable_m5_telemetry_integrity", default=False)
+    en_m7 = _require_strict_bool(raw_cfg, "enable_m7_drift", default=False)
+    inc_suspect = _require_strict_bool(raw_cfg, "include_suspect_in_monitoring", default=False)
+
+    enabled_ids = []
+    try:
+        m1_cfg = None
+        if en_m1:
+            if not isinstance(raw_cfg.get("m1_config"), dict):
+                raise ServiceValidationError("m1_config object required when enable_m1_excursions=true.")
+            m1_cfg = ExcursionDetectorConfig(**raw_cfg["m1_config"])
+            enabled_ids.append("M1_EXCURSIONS")
+        m2_cfg = None
+        if en_m2:
+            raw_m2 = raw_cfg.get("m2_config")
+            if not isinstance(raw_m2, dict) or not isinstance(raw_m2.get("channel_limits"), dict):
+                raise ServiceValidationError("m2_config.channel_limits object required when enable_m2_rate_of_change=true.")
+            limits = {
+                ch: RateLimitRule(**rule)
+                for ch, rule in raw_m2["channel_limits"].items()
+                if isinstance(rule, dict)
+            }
+            if len(limits) != len(raw_m2["channel_limits"]):
+                raise ServiceValidationError("Every m2_config.channel_limits entry must be an object.")
+            m2_cfg = RateOfChangeDetectorConfig(channel_limits=limits)
+            enabled_ids.append("M2_RATE_OF_CHANGE")
+        m3_cfg = None
+        if en_m3:
+            if not isinstance(raw_cfg.get("m3_config"), dict):
+                raise ServiceValidationError("m3_config object required when enable_m3_consistency=true.")
+            m3_cfg = ConsistencyDetectorConfig(**raw_cfg["m3_config"])
+            enabled_ids.append("M3_CONSISTENCY")
+        m4_cfg = None
+        if en_m4:
+            if not isinstance(raw_cfg.get("m4_config"), dict):
+                raise ServiceValidationError("m4_config object required when enable_m4_thermal_residual=true.")
+            m4_cfg = ThermalResidualConfig(**raw_cfg["m4_config"])
+            enabled_ids.append("M4_THERMAL_RESIDUAL")
+        m5_cfg = None
+        if en_m5:
+            raw_m5 = raw_cfg.get("m5_config")
+            if raw_m5 is not None and not isinstance(raw_m5, dict):
+                raise ServiceValidationError("m5_config must be an object or null.")
+            m5_cfg = TelemetryIntegrityConfig(**(raw_m5 if raw_m5 is not None else {}))
+            enabled_ids.append("M5_TELEMETRY_INTEGRITY")
+        m7_cfg = None
+        if en_m7:
+            if not isinstance(raw_cfg.get("m7_config"), dict):
+                raise ServiceValidationError("m7_config object required when enable_m7_drift=true.")
+            m7_cfg = DriftDetectorConfig(**raw_cfg["m7_config"])
+            enabled_ids.append("M7_DRIFT")
+
+        if not enabled_ids:
+            raise ServiceValidationError(
+                "At least one detector must be enabled when anomaly_mode='configured_detectors'."
+            )
+
+        cfg = AnomalyDetectionConfig(
+            enable_m1_excursions=en_m1,
+            enable_m2_rate_of_change=en_m2,
+            enable_m3_consistency=en_m3,
+            enable_m4_thermal_residual=en_m4,
+            enable_m5_telemetry_integrity=en_m5,
+            enable_m7_drift=en_m7,
+            include_suspect_in_monitoring=inc_suspect,
+            m1_config=m1_cfg,
+            m2_config=m2_cfg,
+            m3_config=m3_cfg,
+            m4_config=m4_cfg,
+            m5_config=m5_cfg,
+            m7_config=m7_cfg,
+        )
+    except ServiceValidationError:
+        raise
+    except (TypeError, ValueError) as ex:
+        raise ServiceValidationError(f"Invalid anomaly_config: {ex}") from ex
+
+    return cfg, "CONFIGURED_SUBSET", tuple(enabled_ids)
 
 
 class ServiceAuthError(PermissionError):
@@ -264,6 +408,7 @@ class ScientificServiceHandler:
             enable_decisions = _require_strict_bool(body, "enable_decision_support", default=False)
             enable_anomaly = _require_strict_bool(body, "enable_anomaly_detection", default=False)
             persist_artifact = _require_strict_bool(body, "persist_audit_artifact", default=False)
+            include_records = _require_strict_bool(body, "include_records", default=True)
 
             decision_policy = _parse_decision_policy(body.get("decision_policy"))
             if enable_decisions and decision_policy is None:
@@ -285,21 +430,12 @@ class ScientificServiceHandler:
                 body.get("decision_page_index", 0), "decision_page_index", min_value=0, allow_none=False
             )
 
-            # H-02E: Explicit anomaly scope — never silently imply all M1–M7 detectors ran
+            # H-02E / Stage 6.2: Explicit anomaly scope — never silently imply all M1–M7 detectors ran
             anom_cfg: Optional[AnomalyDetectionConfig] = None
             anomaly_scope = "DISABLED"
+            enabled_detectors: Tuple[str, ...] = ()
             if enable_anomaly:
-                anomaly_mode = body.get("anomaly_mode", "m5_integrity_only")
-                if not isinstance(anomaly_mode, str) or anomaly_mode not in _ALLOWED_ANOMALY_MODES:
-                    raise ServiceValidationError(
-                        f"Unsupported anomaly_mode {anomaly_mode!r}. Currently supported via HTTP bridge: "
-                        f"{sorted(_ALLOWED_ANOMALY_MODES)}."
-                    )
-                anom_cfg = AnomalyDetectionConfig(
-                    enable_m5_telemetry_integrity=True,
-                    m5_config=TelemetryIntegrityConfig(),
-                )
-                anomaly_scope = "M5_TELEMETRY_INTEGRITY_ONLY"
+                anom_cfg, anomaly_scope, enabled_detectors = _parse_optional_anomaly_config(body)
 
             config = ScientificPipelineConfig(
                 execution_timestamp=exec_ts,
@@ -322,6 +458,7 @@ class ScientificServiceHandler:
 
             try:
                 compact = result.to_compact_dict(
+                    include_records=include_records,
                     decision_page_size=page_size,
                     decision_page_index=page_index or 0,
                     audit_artifact_ref=artifact_ref,
@@ -329,7 +466,12 @@ class ScientificServiceHandler:
             except (IndexError, ValueError) as ex:
                 raise ServiceValidationError(f"Invalid pagination request: {ex}") from ex
 
-            return 200, {"ok": True, "anomaly_scope": anomaly_scope, "result": compact}
+            return 200, {
+                "ok": True,
+                "anomaly_scope": anomaly_scope,
+                "enabled_detectors": list(enabled_detectors),
+                "result": compact,
+            }
         except ServiceAuthError:
             return 401, {
                 "ok": False,

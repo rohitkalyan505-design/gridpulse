@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
-import { HttpError, toSafeErrorPayload } from '@/lib/api/errors';
-import { InMemoryRateLimiter } from '@/lib/api/rate-limit';
+import { enforceSameOriginCsrf } from '@/lib/api/csrf';
+import { toSafeErrorPayload } from '@/lib/api/errors';
+import {
+  extractClientKey,
+  InMemoryRateLimiter,
+  rateLimitedResponse,
+} from '@/lib/api/rate-limit';
 import { verifyRequestActor } from '@/lib/auth/session';
 import { getOperationalRepository } from '@/lib/firebase/runtime-store';
 import { requireTenantAccess } from '@/lib/permissions/roles';
@@ -11,6 +16,7 @@ import {
 } from '@/lib/validation/schemas';
 import { transitionRecommendationState } from '@/services/alerts/workflow';
 
+const preAuthLimiter = new InMemoryRateLimiter({ maxRequests: 180, windowMs: 60_000 });
 const limiter = new InMemoryRateLimiter({ maxRequests: 60, windowMs: 60_000 });
 
 export async function POST(
@@ -18,10 +24,16 @@ export async function POST(
   context: { params: Promise<{ id: string }> },
 ) {
   try {
+    enforceSameOriginCsrf(request);
+    const preRate = preAuthLimiter.check(`pre-transition:${extractClientKey(request)}`);
+    if (!preRate.allowed) {
+      return rateLimitedResponse(preRate, 'Too many workflow transition requests.');
+    }
+
     const actor = await verifyRequestActor(request);
-    const rate = limiter.check(`${actor.tenantId}:${actor.uid}`);
+    const rate = limiter.check(`transition:${actor.tenantId}:${actor.uid}`);
     if (!rate.allowed) {
-      throw new HttpError(429, 'RATE_LIMITED', 'Too many workflow transition requests.');
+      return rateLimitedResponse(rate, 'Too many workflow transition requests for this account.');
     }
 
     const { id } = await context.params;

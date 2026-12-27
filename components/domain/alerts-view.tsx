@@ -43,10 +43,18 @@ export function AlertsView() {
   const [note, setNote] = useState('');
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [groundedText, setGroundedText] = useState<string | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [totalCount, setTotalCount] = useState(0);
 
   useEffect(() => {
-    fetch('/api/recommendations')
+    let active = true;
+    const params = new URLSearchParams({ limit: '50' });
+    if (cursor) params.set('cursor', cursor);
+    fetch(`/api/recommendations?${params.toString()}`)
       .then(async (res) => {
+        if (!active) return;
         if (res.status === 401 || res.status === 503) {
           const body = (await res.json()) as { message?: string };
           setMessage(body.message ?? 'Authentication required.');
@@ -58,18 +66,31 @@ export function AlertsView() {
           setState('error');
           return;
         }
-        const json = (await res.json()) as { recommendations: RecommendationItem[] };
+        const json = (await res.json()) as {
+          recommendations: RecommendationItem[];
+          total?: number;
+          pagination?: { hasMore: boolean; nextCursor: string | null; total: number };
+        };
         setItems(json.recommendations);
+        setTotalCount(json.pagination?.total ?? json.total ?? json.recommendations.length);
+        setHasMore(Boolean(json.pagination?.hasMore));
+        setNextCursor(json.pagination?.nextCursor ?? null);
         if (json.recommendations.length > 0) {
           setSelected(json.recommendations[0]);
+        } else {
+          setSelected(null);
         }
         setState('ready');
       })
       .catch(() => {
+        if (!active) return;
         setMessage('Unable to contact /api/recommendations.');
         setState('error');
       });
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [cursor]);
 
   async function submitTransition(targetState: string) {
     if (!selected) return;
@@ -156,6 +177,9 @@ export function AlertsView() {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       <div className="lg:col-span-5 space-y-2">
+        <p className="text-xs text-[#52607a]">
+          Showing {items.length} of {totalCount} recommendations
+        </p>
         {items.map((rec) => {
           const active = selected?.recommendationId === rec.recommendationId;
           return (
@@ -186,6 +210,28 @@ export function AlertsView() {
             </button>
           );
         })}
+        {(cursor || hasMore) && (
+          <div className="flex gap-2 pt-2">
+            {cursor && (
+              <button
+                type="button"
+                onClick={() => setCursor(null)}
+                className="rounded-md border border-[#dde3ee] bg-white px-3 py-1.5 text-xs font-medium text-[#0e1f3d] hover:bg-[#eef1f7]"
+              >
+                First Page
+              </button>
+            )}
+            {hasMore && nextCursor && (
+              <button
+                type="button"
+                onClick={() => setCursor(nextCursor)}
+                className="rounded-md border border-[#dde3ee] bg-white px-3 py-1.5 text-xs font-medium text-[#0e1f3d] hover:bg-[#eef1f7]"
+              >
+                Next Page
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {selected && (

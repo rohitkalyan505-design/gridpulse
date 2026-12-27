@@ -43,6 +43,7 @@ from scientific.validation.rules import ValidationConfig
 
 COMPACT_SCHEMA_VERSION = "gridpulse.pipeline.compact.v1"
 COMPACT_SERIALIZATION_MODE = "COMPACT_OPERATIONAL"
+SUMMARY_SERIALIZATION_MODE = "SUMMARY_ONLY"
 
 
 def _compact_measurement(m: Optional[Measurement[Any]]) -> Optional[Dict[str, Any]]:
@@ -413,6 +414,7 @@ class ScientificPipelineResult:
     def to_compact_dict(
         self,
         *,
+        include_records: bool = True,
         anomaly_warning_info_cap: int = 50,
         anomaly_critical_page_size: Optional[int] = None,
         anomaly_critical_max_page_bytes: Optional[int] = None,
@@ -426,12 +428,19 @@ class ScientificPipelineResult:
         Serializes an explicitly versioned compact operational payload while
         leaving full-audit to_dict() completely unchanged.
 
+        - When include_records=False, switches mode to SUMMARY_ONLY and omits
+          the per-record timeseries array (keeping record_count, batch_loading,
+          validation, provenance, critical issues, exact issue counts, and
+          paginated anomaly/decision assessments intact).
         - Uses readable measurement objects ({value, unit, quality, evidence}).
         - Preserves every CRITICAL issue individually in execution order.
         - Deterministically summarizes WARNING/INFO issues with exact counts,
           first/last timestamps, and missing-timestamp accounting.
         - Keeps audit_artifact_ref=None until an audit artifact is actually persisted.
         """
+        if not isinstance(include_records, bool):
+            raise ValueError(f"include_records must be a bool, got {type(include_records).__name__}.")
+
         critical_issues, issue_summary, issue_counts = _summarize_issues(self.issues)
 
         n_records = max(
@@ -441,92 +450,93 @@ class ScientificPipelineResult:
             len(self.thermal_states),
         )
         compact_records: List[Dict[str, Any]] = []
-        for idx in range(n_records):
-            ef = self.electrical_features[idx] if idx < len(self.electrical_features) else None
-            rl = self.record_loadings[idx] if idx < len(self.record_loadings) else None
-            pi = self.phase_imbalances[idx] if idx < len(self.phase_imbalances) else None
-            th = self.thermal_states[idx] if idx < len(self.thermal_states) else None
+        if include_records:
+            for idx in range(n_records):
+                ef = self.electrical_features[idx] if idx < len(self.electrical_features) else None
+                rl = self.record_loadings[idx] if idx < len(self.record_loadings) else None
+                pi = self.phase_imbalances[idx] if idx < len(self.phase_imbalances) else None
+                th = self.thermal_states[idx] if idx < len(self.thermal_states) else None
 
-            cmur = (
-                pi.current_magnitude_imbalance.max_deviation_percent
-                if (pi is not None and pi.current_magnitude_imbalance is not None)
-                else None
-            )
-            pvur = (
-                pi.phase_voltage_unbalance_rate_pvur
-                if pi is not None
-                else None
-            )
-            if pvur is None and pi is not None and pi.voltage_magnitude_imbalance is not None:
-                pvur = pi.voltage_magnitude_imbalance.max_deviation_percent
+                cmur = (
+                    pi.current_magnitude_imbalance.max_deviation_percent
+                    if (pi is not None and pi.current_magnitude_imbalance is not None)
+                    else None
+                )
+                pvur = (
+                    pi.phase_voltage_unbalance_rate_pvur
+                    if pi is not None
+                    else None
+                )
+                if pvur is None and pi is not None and pi.voltage_magnitude_imbalance is not None:
+                    pvur = pi.voltage_magnitude_imbalance.max_deviation_percent
 
-            compact_records.append(
-                {
-                    "index": idx,
-                    "timestamp": _extract_record_timestamp(ef, rl, pi, th),
-                    "electrical": (
-                        {
-                            "is_computed": ef.is_computed,
-                            "v_avg_rms": _compact_measurement(ef.v_avg_rms),
-                            "i_avg_rms": _compact_measurement(ef.i_avg_rms),
-                            "active_power_kw": _compact_measurement(ef.active_power_kw),
-                            "reactive_power_kvar": _compact_measurement(ef.reactive_power_kvar),
-                            "apparent_power_kva": _compact_measurement(ef.apparent_power_kva),
-                            "power_factor": _compact_measurement(ef.power_factor),
-                            "power_factor_calculated": _compact_measurement(ef.power_factor_calculated),
-                            "frequency_hz": _compact_measurement(ef.frequency_hz),
-                        }
-                        if ef is not None
-                        else None
-                    ),
-                    "loading": (
-                        {
-                            "is_computed": rl.is_computed,
-                            "loading_ratio_pu": _compact_measurement(rl.loading_ratio_pu),
-                            "loading_percent": _compact_measurement(rl.loading_percent),
-                            "loading_state": _to_json_compatible(rl.loading_state),
-                            "is_overloaded": rl.is_overloaded,
-                            "is_emergency": rl.is_emergency,
-                        }
-                        if rl is not None
-                        else None
-                    ),
-                    "thermal": (
-                        {
-                            "is_computed": th.is_computed,
-                            "is_continuity_break": th.is_continuity_break,
-                            "is_thermal_quarantined": th.is_thermal_quarantined,
-                            "is_integration_complete": th.is_integration_complete,
-                            "ambient_temp_c": _compact_measurement(th.ambient_temp_c),
-                            "top_oil_temp_c": _compact_measurement(th.top_oil_temp_c),
-                            "hot_spot_temp_c": _compact_measurement(th.hot_spot_temp_c),
-                            "top_oil_rise_k": _compact_measurement(th.top_oil_rise_k),
-                            "hot_spot_rise_k": _compact_measurement(th.hot_spot_rise_k),
-                            "aging_acceleration_factor_faa": _compact_measurement(
-                                th.aging_acceleration_factor_faa
-                            ),
-                            "relative_ageing_rate_v": _compact_measurement(th.relative_ageing_rate_v),
-                            "cumulative_aging_hours": _compact_measurement(th.cumulative_aging_hours),
-                            "loss_of_life_percent": _compact_measurement(th.loss_of_life_percent),
-                        }
-                        if th is not None
-                        else None
-                    ),
-                    "imbalance": (
-                        {
-                            "is_computed": pi.is_computed,
-                            "pvur": _compact_measurement(pvur),
-                            "cmur": _compact_measurement(cmur),
-                            "vuf": _compact_measurement(pi.voltage_unbalance_factor_vuf),
-                            "cuf": _compact_measurement(pi.current_unbalance_factor_cuf),
-                            "neutral_current_a": _compact_measurement(pi.neutral_current_a),
-                            "derating_factor_pu": _compact_measurement(pi.derating_factor_pu),
-                        }
-                        if pi is not None
-                        else None
-                    ),
-                }
-            )
+                compact_records.append(
+                    {
+                        "index": idx,
+                        "timestamp": _extract_record_timestamp(ef, rl, pi, th),
+                        "electrical": (
+                            {
+                                "is_computed": ef.is_computed,
+                                "v_avg_rms": _compact_measurement(ef.v_avg_rms),
+                                "i_avg_rms": _compact_measurement(ef.i_avg_rms),
+                                "active_power_kw": _compact_measurement(ef.active_power_kw),
+                                "reactive_power_kvar": _compact_measurement(ef.reactive_power_kvar),
+                                "apparent_power_kva": _compact_measurement(ef.apparent_power_kva),
+                                "power_factor": _compact_measurement(ef.power_factor),
+                                "power_factor_calculated": _compact_measurement(ef.power_factor_calculated),
+                                "frequency_hz": _compact_measurement(ef.frequency_hz),
+                            }
+                            if ef is not None
+                            else None
+                        ),
+                        "loading": (
+                            {
+                                "is_computed": rl.is_computed,
+                                "loading_ratio_pu": _compact_measurement(rl.loading_ratio_pu),
+                                "loading_percent": _compact_measurement(rl.loading_percent),
+                                "loading_state": _to_json_compatible(rl.loading_state),
+                                "is_overloaded": rl.is_overloaded,
+                                "is_emergency": rl.is_emergency,
+                            }
+                            if rl is not None
+                            else None
+                        ),
+                        "thermal": (
+                            {
+                                "is_computed": th.is_computed,
+                                "is_continuity_break": th.is_continuity_break,
+                                "is_thermal_quarantined": th.is_thermal_quarantined,
+                                "is_integration_complete": th.is_integration_complete,
+                                "ambient_temp_c": _compact_measurement(th.ambient_temp_c),
+                                "top_oil_temp_c": _compact_measurement(th.top_oil_temp_c),
+                                "hot_spot_temp_c": _compact_measurement(th.hot_spot_temp_c),
+                                "top_oil_rise_k": _compact_measurement(th.top_oil_rise_k),
+                                "hot_spot_rise_k": _compact_measurement(th.hot_spot_rise_k),
+                                "aging_acceleration_factor_faa": _compact_measurement(
+                                    th.aging_acceleration_factor_faa
+                                ),
+                                "relative_ageing_rate_v": _compact_measurement(th.relative_ageing_rate_v),
+                                "cumulative_aging_hours": _compact_measurement(th.cumulative_aging_hours),
+                                "loss_of_life_percent": _compact_measurement(th.loss_of_life_percent),
+                            }
+                            if th is not None
+                            else None
+                        ),
+                        "imbalance": (
+                            {
+                                "is_computed": pi.is_computed,
+                                "pvur": _compact_measurement(pvur),
+                                "cmur": _compact_measurement(cmur),
+                                "vuf": _compact_measurement(pi.voltage_unbalance_factor_vuf),
+                                "cuf": _compact_measurement(pi.current_unbalance_factor_cuf),
+                                "neutral_current_a": _compact_measurement(pi.neutral_current_a),
+                                "derating_factor_pu": _compact_measurement(pi.derating_factor_pu),
+                            }
+                            if pi is not None
+                            else None
+                        ),
+                    }
+                )
 
         bl = self.batch_loading
         compact_batch_loading = (
@@ -615,9 +625,13 @@ class ScientificPipelineResult:
                 if tag not in omissions:
                     omissions.append(tag)
 
+        if not include_records:
+            omissions.append("per_record.timeseries_array")
+
         return {
             "schema_version": COMPACT_SCHEMA_VERSION,
-            "mode": COMPACT_SERIALIZATION_MODE,
+            "mode": COMPACT_SERIALIZATION_MODE if include_records else SUMMARY_SERIALIZATION_MODE,
+            "records_included": include_records,
             "audit_artifact_ref": audit_artifact_ref,
             "run_id": self.run_id,
             "asset_id": self.asset_id,
@@ -646,7 +660,7 @@ class ScientificPipelineResult:
             "batch_loading": compact_batch_loading,
             "anomaly_assessment": compact_anomaly,
             "decision_assessment": compact_decision,
-            "record_count": len(compact_records),
+            "record_count": n_records,
             "records": compact_records,
             "issue_counts": issue_counts,
             "critical_issues": critical_issues,

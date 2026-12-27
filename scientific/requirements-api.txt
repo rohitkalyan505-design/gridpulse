@@ -1,0 +1,12 @@
+# ==============================================================================
+# GridPulse — Optional Python Scientific HTTP Bridge Dependencies (Stage 6.2)
+# ==============================================================================
+# NOT installed by default in the base scientific environment.
+# Install ONLY when deploying the optional HTTP service wrapper
+# (scientific.api.service:create_fastapi_app).
+# Production deployment remains deferred pending infrastructure provider selection.
+# ==============================================================================
+
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.9.0

@@ -6,18 +6,26 @@ import React from 'react';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Cpu,
+  FileText,
   LayoutDashboard,
   Lock,
+  Settings,
+  Shield,
   ShieldCheck,
 } from 'lucide-react';
 
 const NAV_ITEMS = [
-  { href: '/', label: 'Platform Status', icon: Activity },
-  { href: '/dashboard', label: 'Operational Overview', icon: LayoutDashboard },
+  { href: '/', label: 'Platform', icon: Activity },
+  { href: '/dashboard', label: 'Overview', icon: LayoutDashboard },
   { href: '/assets', label: 'Assets', icon: Cpu },
   { href: '/alerts', label: 'Recommendations', icon: AlertTriangle },
-  { href: '/login', label: 'Authentication', icon: Lock },
+  { href: '/analytics', label: 'Analytics', icon: BarChart3 },
+  { href: '/reports', label: 'Reports', icon: FileText },
+  { href: '/settings', label: 'Settings', icon: Settings },
+  { href: '/admin', label: 'Admin', icon: Shield },
+  { href: '/login', label: 'Auth', icon: Lock },
 ];
 
 export function AppShell({
@@ -33,11 +41,20 @@ export function AppShell({
 
   return (
     <div className="min-h-screen flex flex-col lg:flex-row bg-[#f5f7fb] text-[#0e1f3d]">
-      <aside className="w-full lg:w-64 shrink-0 bg-[#0e1f3d] text-[#f4f6fb] flex flex-col border-b lg:border-b-0 lg:border-r border-[#1e335c]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-[#6347f5] focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-white"
+      >
+        Skip to main content
+      </a>
+      <aside
+        aria-label="Primary navigation"
+        className="w-full lg:w-64 shrink-0 bg-[#0e1f3d] text-[#f4f6fb] flex flex-col border-b lg:border-b-0 lg:border-r border-[#1e335c]"
+      >
         <div className="px-6 py-5 border-b border-[#1e335c]">
           <div className="flex items-center gap-2.5">
             <div className="h-8 w-8 rounded-lg bg-[#6347f5] flex items-center justify-center">
-              <ShieldCheck className="h-4 w-4 text-white" />
+              <ShieldCheck className="h-4 w-4 text-white" aria-hidden="true" />
             </div>
             <div>
               <p className="text-sm font-semibold tracking-tight leading-none">GridPulse</p>
@@ -47,19 +64,21 @@ export function AppShell({
         </div>
         <nav className="p-3 flex lg:flex-col gap-1 overflow-x-auto">
           {NAV_ITEMS.map((item) => {
-            const active = pathname === item.href;
+            const active =
+              item.href === '/' ? pathname === '/' : pathname === item.href || pathname.startsWith(`${item.href}/`);
             const Icon = item.icon;
             return (
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium whitespace-nowrap transition-colors ${
+                aria-current={active ? 'page' : undefined}
+                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a798ff] ${
                   active
                     ? 'bg-[#6347f5] text-white'
                     : 'text-[#c9d4e8] hover:bg-[#1a2f57] hover:text-white'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 {item.label}
               </Link>
             );
@@ -78,11 +97,13 @@ export function AppShell({
             <p className="text-sm text-[#52607a] mt-0.5">{subtitle}</p>
           </div>
           <span className="inline-flex items-center gap-1.5 self-start sm:self-auto rounded-full border border-[#dde3ee] bg-[#f5f7fb] px-3 py-1 text-xs font-medium text-[#0e1f3d]">
-            <span className="h-2 w-2 rounded-full bg-[#6347f5]" />
+            <span className="h-2 w-2 rounded-full bg-[#6347f5]" aria-hidden="true" />
             Human review required
           </span>
         </header>
-        <main className="flex-1 p-6 max-w-7xl w-full mx-auto space-y-6">{children}</main>
+        <main id="main-content" className="flex-1 p-6 max-w-7xl w-full mx-auto space-y-6">
+          {children}
+        </main>
       </div>
     </div>
   );

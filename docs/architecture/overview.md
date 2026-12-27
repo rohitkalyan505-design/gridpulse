@@ -1,46 +1,31 @@
 # GridPulse Architecture Overview
 
-## Status Demarcation
+## Status Demarcation (Post-Stage 6.6)
 
-- **CURRENT (Stage 5.9 — Local Foundation Implemented; Cloud Providers Unconfigured)**:
-  - Layer 1 (`scientific/`): Steps 1–7 scientific & anomaly engines (M1–M7), deterministic pipeline orchestrator, compact JSON serialization with `CRITICAL`-event pagination, **plus** Step 8 asset-agnostic `DecisionSupportEngine`, `TransformerRuleAdapter`, explicit `DecisionPolicyConfig`, categorical priorities (**J1**), opt-in `ScientificPipelineResult.decision_assessment`, and SHA-256 recommendation pagination.
-  - Layer 2 (`scientific/api/`, `lib/`, `services/`, `app/api/`): `ScientificServiceHandler` (optional FastAPI factory — `fastapi`/`uvicorn` not installed), immutable create-only + read-back-verified `AuditArtifactStore` adapters (local verified + Supabase REST adapter), RBAC, tenant isolation, HMAC session verification, fail-closed Firebase Admin boundary (`liveAuthReady=false`), non-persistent `InMemoryOperationalRepository`, controlled workflow lifecycle (`services/alerts/workflow.ts`), bounded Groq + Gemini grounded AI explanation layer with deterministic fallback, and integration boundary registry.
-  - Layer 3 (`app/`, `components/`): Next.js 16 operational pages (`/`, `/dashboard`, `/assets`, `/alerts`, `/login`) with server-component auth guards, state-aware workflow controls, light/navy/purple industrial theme, and zero fabricated customer data.
-- **UNCONFIGURED / FUTURE (Requires Credentials, Packages, or Field Data)**:
-  - Live Firebase Authentication & Firestore persistence (`firebase`/`firebase-admin` SDKs and `.env.local` credentials absent), live Supabase Storage verification, live Groq/Gemini API verification, FastAPI runtime serving, Vitest/Playwright suites, distributed rate limiting, real AMI/SCADA/CMMS connectors, M8 ML detectors, and calibrated field validation.
+| Layer / Capability | Status | Live Verified | Field Validated |
+|---|---|---|---|
+| **Layer 1: Scientific Engine (Steps 1–6)** | Implemented & locally tested (`scientific/`) | N/A (pure Python) | **No** (synthetic only) |
+| **Layer 1: Anomaly Detection (M1–M7)** | Implemented & locally tested (`scientific/anomaly/`) | N/A (pure Python) | **No** (synthetic only) |
+| **Layer 1: Decision Support (Step 8, J1–J5)** | Implemented & locally tested (`scientific/decisions/`) | N/A (pure Python) | **No** (synthetic only) |
+| **Summary-Only & Compact Serialization + RSS Helper** | Implemented & locally tested (`contracts.py`, `benchmarks/`) | N/A (pure Python) | **No** |
+| **Python Service Bridge (`ScientificServiceHandler`)** | Implemented & locally tested (`m5_integrity_only` + `configured_detectors`) | **No** (`fastapi`/`uvicorn` optional/absent) | **No** |
+| **Web Security Foundation (Headers, CSRF, Health Split, Pagination, Bounded Limiter)** | Implemented & locally tested (`next.config.ts`, `lib/api/`, `app/api/`) | **No** | **No** |
+| **Provider-Neutral Operational Workflows** | Implemented & locally tested (`lib/workflows/`, `services/alerts/workflow.ts`) | **No** (no persistent DB) | **No** |
+| **Customer-Facing UI Shell & Views** | Implemented locally (`/`, `/dashboard`, `/assets`, `/assets/[id]`, `/alerts`, `/analytics`, `/reports`, `/settings`, `/admin`, `/login`) | **No** (requires auth/persistence) | **No** |
+| **CI Pipeline (`.github/workflows/ci.yml`)** | Configured (Python + TS + ESLint + Node tests + Next build) | **No** (unpushed local file) | **No** |
+| **Database, Auth Provider, File Storage, Ingestion Infra, Deployment** | **Deferred to Stage 7** (pending founder provider selection) | **No** | **No** |
 
-## Component Architecture
+## Three-Tier Separation
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│                    Presentation Layer                        │
-│   Next.js 16 (React 19, TypeScript, Tailwind CSS, shadcn)    │
-│   [CURRENT: Operational Pages | PLANNED: Charts/E2E]           │
-└──────────────┬───────────────────────────────┬───────────────┘
-               │                               │
-┌──────────────▼───────────────┐ ┌─────────────▼───────────────┐
-│     Authentication & Data    │ │      File Storage ONLY      │
-│   Firebase Auth & Firestore  │ │      Supabase Storage       │
-│ [BOUNDARY: Unconfigured]     │ │ [ADAPTER: Unconfigured]     │
-└──────────────┬───────────────┘ └─────────────┬───────────────┘
-               │                               │
-┌──────────────▼───────────────────────────────▼───────────────┐
-│               Service Orchestration Layer                    │
-│   Next.js Server Actions & API Route Handlers                │
-│  [CURRENT: API Routes + Workflow | In-Memory Store]          │
-└──────────────┬───────────────────────────────┬───────────────┘
-               │                               │
-┌──────────────▼───────────────┐ ┌─────────────▼───────────────┐
-│     Grounded AI Inference    │ │   Python Scientific Engine  │
-│         Groq & Gemini        │ │   NumPy, Pandas, SciPy,     │
-│   (Synthesis & Explanation)  │ │   scikit-learn (FastAPI)    │
-│[CURRENT: Groq+Gemini+Fallback]│ │[CURRENT: Local | Bridge Opt.]│
-└──────────────────────────────┘ └─────────────────────────────┘
+Layer 1: Deterministic Physics & Decision Core (scientific/)
+   └─ Steps 1–6 (IEC/IEEE equations) -> M1–M7 Anomaly Screening -> Step 8 Decision Rules (J1–J5)
+Layer 2: Provider-Independent Operational Backend (lib/, services/, app/api/, scientific/api/)
+   └─ Security Headers, CSRF, RBAC, Tenant Scoping, Pagination, Bounded Rate Limiter,
+      Workflow State Machines, Locked Deterministic AI Explanations, Bridge Client
+Layer 3: Customer-Facing UI (app/, components/)
+   └─ Responsive App Router pages with explicit MEASURED / CALCULATED / MODELED / INFERRED / UNKNOWN
+      labels, honest empty/unavailable states, and zero fabricated telemetry
 ```
 
-## System Responsibilities
-
-1. **Frontend / UI**: Presentation, visualization (Recharts), tabular data interaction (TanStack Table), and user role enforcement. No heavy numerical or electrical engineering calculations are performed on the client.
-2. **Persistence**: Firebase Firestore stores asset definitions, operational logs, and alarm states. Supabase Storage stores high-density interval telemetry files, raw CSV/JSON dumps, and generated PDF reports.
-3. **Scientific Engine**: Executes pure mathematical, physical, and statistical computations. Fully decoupled from web framework concerns.
-4. **AI Inference**: Provides human-readable diagnostic interpretation and executive briefings grounded strictly in validated scientific outputs.
+See [stage6_readiness.md](file:///c:/Users/vishn/Desktop/Resume-building/gridpulse/docs/architecture/stage6_readiness.md) for full API contracts, benchmarks, deferred items, and Stage 7 integration points.

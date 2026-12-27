@@ -68,6 +68,24 @@ export function requireStrictUtcIso(value: unknown, fieldName: string): string {
 }
 
 const SAFE_RECOMMENDATION_ID_RE = /^rec-[0-9a-f]{24}$/;
+const SAFE_ASSET_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+export function validateAssetId(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new ValidationError('assetId must be a string.');
+  }
+  if (!value || value !== value.trim() || value.length > 128) {
+    throw new ValidationError(
+      'assetId must be a trimmed non-empty string up to 128 characters.',
+    );
+  }
+  if (!SAFE_ASSET_ID_RE.test(value) || value.includes('..')) {
+    throw new ValidationError(
+      'assetId may contain only letters, digits, dot, underscore, and hyphen (no "..").',
+    );
+  }
+  return value;
+}
 
 export function validateRecommendationId(value: unknown): string {
   const s = requireNonEmptyString(value, 'recommendationId', 64);
