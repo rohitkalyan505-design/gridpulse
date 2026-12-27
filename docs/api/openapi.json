@@ -1,0 +1,355 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "GridPulse Web Operational API",
+    "version": "0.7.4",
+    "description": "Implemented Next.js App Router operational API contract for GridPulse (Stage 7D). Documents ONLY actually implemented endpoints. Live Firebase authentication, Firestore persistence, Supabase blob storage, and external LLM calls remain deferred/disabled; POST /api/auth/session always returns 503 AUTH_NOT_CONFIGURED and POST /api/recommendations/{id}/explain always forces allowExternal=false (deterministic template explanations only). Report PDF export is not implemented."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Same-origin Next.js App Router server"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "gp_session",
+        "description": "HMAC-signed session cookie verified by verifyRequestActor()."
+      },
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Bearer token boundary; fails closed without configured Firebase Admin credentials."
+      }
+    },
+    "schemas": {
+      "ErrorPayload": {
+        "type": "object",
+        "required": ["ok", "error_code", "message"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "error_code": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      },
+      "PaginationMeta": {
+        "type": "object",
+        "required": ["total", "limit", "offset", "hasMore"],
+        "properties": {
+          "total": { "type": "integer", "minimum": 0 },
+          "limit": { "type": "integer", "minimum": 1 },
+          "offset": { "type": "integer", "minimum": 0 },
+          "hasMore": { "type": "boolean" },
+          "nextCursor": { "type": ["string", "null"] }
+        }
+      },
+      "PersistenceMeta": {
+        "type": "object",
+        "required": ["backend", "persistent"],
+        "properties": {
+          "backend": { "type": "string" },
+          "persistent": { "type": "boolean" }
+        }
+      }
+    },
+    "parameters": {
+      "TenantIdQuery": {
+        "name": "tenantId",
+        "in": "query",
+        "required": false,
+        "schema": { "type": "string" },
+        "description": "Optional tenant override; enforced by requireTenantAccess(actor, requestedTenant)."
+      },
+      "AssetIdPath": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" },
+        "description": "Validated strictly by validateAssetId()."
+      },
+      "RecommendationIdPath": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" },
+        "description": "Validated strictly by validateRecommendationId()."
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Missing, invalid, or expired authentication credentials.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorPayload" } } }
+      },
+      "Forbidden": {
+        "description": "Authenticated actor lacks required RBAC permission or tenant access.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorPayload" } } }
+      },
+      "RateLimited": {
+        "description": "Rate limit exceeded (InMemoryRateLimiter pre-auth and/or per-account).",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorPayload" } } }
+      },
+      "BadRequest": {
+        "description": "Validation failure or malformed JSON request body.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorPayload" } } }
+      },
+      "NotFound": {
+        "description": "Resource not found under the caller's tenant scope (uniform 404 prevents cross-tenant existence leaks).",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorPayload" } } }
+      }
+    }
+  },
+  "paths": {
+    "/api/health": {
+      "get": {
+        "summary": "Public liveness probe",
+        "description": "Minimal public liveness check. Exposes no environment variables, secrets, integration states, or dependency versions.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Service is alive (Cache-Control: no-store).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "service", "status"],
+                  "properties": {
+                    "ok": { "type": "boolean", "const": true },
+                    "service": { "type": "string", "const": "gridpulse-web" },
+                    "status": { "type": "string", "const": "alive" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/status": {
+      "get": {
+        "summary": "Administrative subsystem diagnostics",
+        "description": "Requires PLATFORM_ADMIN role and tenant:manage permission. Pre-auth rate limit: 120 req/min/client. Account rate limit: 30 req/min/uid.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-required-permission": "tenant:manage",
+        "x-required-role": "PLATFORM_ADMIN",
+        "x-rate-limit": { "preAuthPerMin": 120, "accountPerMin": 30 },
+        "responses": {
+          "200": { "description": "Subsystem configuration booleans (no secret values)." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/auth/session": {
+      "get": {
+        "summary": "Inspect current authenticated session",
+        "description": "Rate limit: 60 req/min/client.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-rate-limit": { "clientPerMin": 60 },
+        "responses": {
+          "200": { "description": "Authenticated session summary (Cache-Control: no-store)." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      },
+      "post": {
+        "summary": "Session minting endpoint (not configured)",
+        "description": "Enforces CSRF same-origin check and 60 req/min/client rate limit. Always fails closed with 503 AUTH_NOT_CONFIGURED until a live auth provider is selected. Never mints sessions from client-supplied claims.",
+        "security": [],
+        "x-csrf-protected": true,
+        "x-rate-limit": { "clientPerMin": 60 },
+        "responses": {
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": {
+            "description": "AUTH_NOT_CONFIGURED — live auth provider selection deferred.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorPayload" } } }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Clear session cookie",
+        "description": "Enforces CSRF same-origin check and 60 req/min/client rate limit.",
+        "security": [],
+        "x-csrf-protected": true,
+        "x-rate-limit": { "clientPerMin": 60 },
+        "responses": {
+          "200": { "description": "Session cookie cleared (signedOut: true)." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/assets": {
+      "get": {
+        "summary": "List tenant-scoped assets",
+        "description": "Requires asset:read permission and tenant isolation. Pre-auth: 300 req/min/client; account: 120 req/min.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-required-permission": "asset:read",
+        "x-rate-limit": { "preAuthPerMin": 300, "accountPerMin": 120 },
+        "parameters": [
+          { "$ref": "#/components/parameters/TenantIdQuery" },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated tenant assets.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "tenantId", "total", "persistence", "assets", "pagination"],
+                  "properties": {
+                    "ok": { "type": "boolean", "const": true },
+                    "tenantId": { "type": "string" },
+                    "total": { "type": "integer" },
+                    "persistence": { "$ref": "#/components/schemas/PersistenceMeta" },
+                    "assets": { "type": "array", "items": { "type": "object" } },
+                    "pagination": { "$ref": "#/components/schemas/PaginationMeta" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/assets/{id}": {
+      "get": {
+        "summary": "Get tenant-scoped asset detail",
+        "description": "Requires asset:read permission and tenant isolation. Returns uniform 404 for nonexistent or other-tenant assets.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-required-permission": "asset:read",
+        "x-rate-limit": { "preAuthPerMin": 300, "accountPerMin": 120 },
+        "parameters": [
+          { "$ref": "#/components/parameters/AssetIdPath" },
+          { "$ref": "#/components/parameters/TenantIdQuery" }
+        ],
+        "responses": {
+          "200": { "description": "Asset record with persistence metadata (Cache-Control: no-store)." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/recommendations": {
+      "get": {
+        "summary": "List tenant-scoped operational recommendations",
+        "description": "Requires recommendation:read permission. Supports optional assetId and validated workflow state filters plus cursor pagination.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-required-permission": "recommendation:read",
+        "x-rate-limit": { "preAuthPerMin": 300, "accountPerMin": 120 },
+        "parameters": [
+          { "$ref": "#/components/parameters/TenantIdQuery" },
+          { "name": "assetId", "in": "query", "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "cursor", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Paginated recommendations." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/recommendations/{id}": {
+      "get": {
+        "summary": "Get recommendation detail and transition history",
+        "description": "Requires recommendation:read permission and tenant isolation.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-required-permission": "recommendation:read",
+        "x-rate-limit": { "preAuthPerMin": 300, "accountPerMin": 120 },
+        "parameters": [
+          { "$ref": "#/components/parameters/RecommendationIdPath" },
+          { "$ref": "#/components/parameters/TenantIdQuery" }
+        ],
+        "responses": {
+          "200": { "description": "Recommendation and audit transition list." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/recommendations/{id}/explain": {
+      "post": {
+        "summary": "Generate deterministic template explanation",
+        "description": "Requires CSRF check, ai:explain permission, and tenant isolation. Hardcodes allowExternal=false (Stage 5.11 M-03 lock): external free-text LLM output cannot be enabled by callers.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-csrf-protected": true,
+        "x-required-permission": "ai:explain",
+        "x-rate-limit": { "preAuthPerMin": 180, "accountPerMin": 60 },
+        "parameters": [
+          { "$ref": "#/components/parameters/RecommendationIdPath" },
+          { "$ref": "#/components/parameters/TenantIdQuery" }
+        ],
+        "responses": {
+          "200": { "description": "Deterministic grounded explanation template." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/recommendations/{id}/transition": {
+      "post": {
+        "summary": "Transition recommendation workflow state",
+        "description": "Requires CSRF check, tenant isolation, valid non-empty JSON body, and idempotency key validation via parseTransitionRequest().",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-csrf-protected": true,
+        "x-rate-limit": { "preAuthPerMin": 180, "accountPerMin": 60 },
+        "parameters": [
+          { "$ref": "#/components/parameters/RecommendationIdPath" },
+          { "$ref": "#/components/parameters/TenantIdQuery" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["targetState", "reason", "idempotencyKey"],
+                "properties": {
+                  "targetState": { "type": "string" },
+                  "reason": { "type": "string" },
+                  "idempotencyKey": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Transition applied or idempotently replayed with audit record." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "description": "Workflow state conflict or idempotency collision." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    }
+  },
+  "x-python-scientific-bridge": {
+    "status": "OPTIONAL_UNSERVED_IN_DEFAULT_RUNTIME",
+    "note": "scientific/api/service.py defines create_fastapi_app() with GET /health and POST /v1/pipeline/run (protected by X-GridPulse-Service-Key). fastapi/uvicorn are not installed in the default environment and no HTTP report-upload endpoint exists yet."
+  }
+}
