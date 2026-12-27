@@ -229,6 +229,304 @@ class TestStage6PayloadBridgeAndRss(unittest.TestCase):
         self.assertEqual(resp_null["anomaly_scope"], "M5_TELEMETRY_INTEGRITY_ONLY")
         self.assertEqual(resp_null["enabled_detectors"], ["M5_TELEMETRY_INTEGRITY"])
 
+    def test_m6_baseline_bridge_parity_and_validation(self) -> None:
+        handler = ScientificServiceHandler(service_api_key=self.secret)
+        valid_baseline = {
+            "baseline_id": "base-s7b-01",
+            "asset_id": "TX-S6-API",
+            "feature_names": ["v_a_rms"],
+            "baseline_window_start": "2026-06-01T00:00:00Z",
+            "baseline_window_end": "2026-06-30T23:55:00Z",
+            "min_baseline_samples": 10,
+            "source_class": "ASSET_VERIFIED",
+            "is_verified": True,
+            "feature_stats": {
+                "v_a_rms": {
+                    "feature_name": "v_a_rms",
+                    "unit": "V",
+                    "median": 220.0,
+                    "mad": 1.0,
+                    "sample_count": 100,
+                    "evidence": "INFERRED",
+                }
+            },
+        }
+        valid_m6 = {
+            "feature_thresholds_mad_z": {"v_a_rms": 3.5},
+            "min_baseline_samples": 10,
+            "min_consecutive_samples": 1,
+        }
+
+        # Valid M6 runs actual M6_BASELINE_MAD detector (230V vs median=220, MAD=1 -> z=6.74 > 3.5)
+        code, resp = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                include_records=False,
+                anomaly_mode="configured_detectors",
+                anomaly_config={
+                    "enable_m6_baseline": True,
+                    "m6_config": valid_m6,
+                },
+                anomaly_baseline_spec=valid_baseline,
+            ),
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(resp["anomaly_scope"], "CONFIGURED_SUBSET")
+        self.assertEqual(resp["enabled_detectors"], ["M6_BASELINE_MAD"])
+        m6_status = resp["result"]["anomaly_assessment"]["detector_statuses"]["M6_BASELINE_MAD"]
+        self.assertEqual(m6_status["status"], "EVALUATED")
+        self.assertGreaterEqual(m6_status["event_count"], 1)
+
+        # Missing baseline -> 400
+        code_nobase, _ = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+            ),
+        )
+        self.assertEqual(code_nobase, 400)
+
+        # Missing m6_config -> 400
+        code_nocfg, _ = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True},
+                anomaly_baseline_spec=valid_baseline,
+            ),
+        )
+        self.assertEqual(code_nocfg, 400)
+
+        # Baseline supplied when M6 disabled -> 400 (no silent config loss)
+        code_disabled_base, _ = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m5_telemetry_integrity": True, "enable_m6_baseline": False},
+                anomaly_baseline_spec=valid_baseline,
+            ),
+        )
+        self.assertEqual(code_disabled_base, 400)
+
+        # Baseline supplied in m5_integrity_only -> 400
+        code_m5_base, _ = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                anomaly_mode="m5_integrity_only",
+                anomaly_baseline_spec=valid_baseline,
+            ),
+        )
+        self.assertEqual(code_m5_base, 400)
+
+        # Baseline supplied when anomaly detection disabled -> 400
+        code_off_base, _ = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                enable_anomaly_detection=False,
+                anomaly_baseline_spec=valid_baseline,
+            ),
+        )
+        self.assertEqual(code_off_base, 400)
+
+        # Asset ID mismatch -> 400
+        mismatch_base = {**valid_baseline, "asset_id": "TX-WRONG-ASSET"}
+        code_mm, _ = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                anomaly_baseline_spec=mismatch_base,
+            ),
+        )
+        self.assertEqual(code_mm, 400)
+
+        # Boolean numeric / NaN / Infinity / evidence=UNKNOWN -> 400
+        for bad_stats in (
+            {**valid_baseline["feature_stats"]["v_a_rms"], "median": True},
+            {**valid_baseline["feature_stats"]["v_a_rms"], "mad": float("nan")},
+            {**valid_baseline["feature_stats"]["v_a_rms"], "mad": float("inf")},
+            {**valid_baseline["feature_stats"]["v_a_rms"], "evidence": "UNKNOWN"},
+        ):
+            bad_b = {**valid_baseline, "feature_stats": {"v_a_rms": bad_stats}}
+            c_bad, _ = handler.handle_run_pipeline(
+                headers=self.headers,
+                body=_base_api_body(
+                    anomaly_mode="configured_detectors",
+                    anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                    anomaly_baseline_spec=bad_b,
+                ),
+            )
+            self.assertEqual(c_bad, 400)
+
+        # Bool / invalid threshold in m6_config -> 400
+        for bad_thr in (True, 0, -1.0, float("nan")):
+            c_thr, _ = handler.handle_run_pipeline(
+                headers=self.headers,
+                body=_base_api_body(
+                    anomaly_mode="configured_detectors",
+                    anomaly_config={
+                        "enable_m6_baseline": True,
+                        "m6_config": {**valid_m6, "feature_thresholds_mad_z": {"v_a_rms": bad_thr}},
+                    },
+                    anomaly_baseline_spec=valid_baseline,
+                ),
+            )
+            self.assertEqual(c_thr, 400)
+
+        # Stage 7B.2 (M-3): Recursive strict validation of model_metadata
+        # Non-finite floats, unsupported objects, non-string keys, and circular references -> 400
+        circular_dict = {}
+        circular_dict["self"] = circular_dict
+        circular_list = []
+        circular_list.append(circular_list)
+
+        bad_metadata_cases = (
+            {"bad": float("nan")},
+            {"bad": float("inf")},
+            {"bad": float("-inf")},
+            {"nested": {"deep": {"nan": float("nan")}}},
+            {"nested": {"deep": {"inf": float("inf")}}},
+            {"nested": {"deep": {"ninf": float("-inf")}}},
+            {"items": [1, {"x": float("nan")}]},
+            {"items": [1, [2, float("inf")]]},
+            {"items": [float("-inf")]},
+            {"obj": object()},
+            {"dt": datetime(2026, 7, 1, 0, 0, 0, tzinfo=timezone.utc)},
+            {"tup": (1, 2)},
+            {1: "non-string-top-key"},
+            {"nested": {1: "non-string-nested-key"}},
+            circular_dict,
+            {"nested": circular_list},
+            "not-an-object",
+            None,
+        )
+        for bad_meta in bad_metadata_cases:
+            bad_b = {**valid_baseline, "model_metadata": bad_meta}
+            c_meta, r_meta = handler.handle_run_pipeline(
+                headers=self.headers,
+                body=_base_api_body(
+                    anomaly_mode="configured_detectors",
+                    anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                    anomaly_baseline_spec=bad_b,
+                ),
+            )
+            self.assertEqual(c_meta, 400, f"Expected 400 for model_metadata={bad_meta!r}")
+            self.assertEqual(r_meta["error_code"], "VALIDATION_ERROR")
+
+        # Valid finite nested metadata executes M6 cleanly (including shared non-circular ref)
+        shared_leaf = {"window_days": 30, "tags": ["synthetic", "on-peak"], "gain": 1.0, "note": None, "ok": True}
+        valid_meta_base = {
+            **valid_baseline,
+            "model_metadata": {
+                "source": "synthetic-fit",
+                "primary": shared_leaf,
+                "mirror": shared_leaf,
+                "nested_list": [1, 2.5, {"label": "baseline"}],
+            },
+        }
+        c_meta_ok, r_meta_ok = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                include_records=False,
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                anomaly_baseline_spec=valid_meta_base,
+            ),
+        )
+        self.assertEqual(c_meta_ok, 200)
+        m6_ok_status = r_meta_ok["result"]["anomaly_assessment"]["detector_statuses"]["M6_BASELINE_MAD"]
+        self.assertEqual(m6_ok_status["status"], "EVALUATED")
+        self.assertGreaterEqual(m6_ok_status["event_count"], 1)
+
+        # Additional M6 edge cases: non-UTC window, MAD==0 without floor, unit mismatch,
+        # min_value > max_value, bool/non-finite mad_floor_by_feature
+        non_utc_base = {**valid_baseline, "baseline_window_start": "2026-06-01T00:00:00+05:30"}
+        c_nu, r_nu = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                anomaly_baseline_spec=non_utc_base,
+            ),
+        )
+        self.assertEqual(c_nu, 400)
+        self.assertEqual(r_nu["error_code"], "VALIDATION_ERROR")
+
+        min_gt_max_base = {
+            **valid_baseline,
+            "feature_stats": {
+                "v_a_rms": {**valid_baseline["feature_stats"]["v_a_rms"], "min_value": 250.0, "max_value": 200.0}
+            },
+        }
+        c_mmv, r_mmv = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                anomaly_baseline_spec=min_gt_max_base,
+            ),
+        )
+        self.assertEqual(c_mmv, 400)
+        self.assertEqual(r_mmv["error_code"], "VALIDATION_ERROR")
+
+        for bad_floor in (True, float("nan"), float("inf"), -0.5):
+            c_fl, r_fl = handler.handle_run_pipeline(
+                headers=self.headers,
+                body=_base_api_body(
+                    anomaly_mode="configured_detectors",
+                    anomaly_config={
+                        "enable_m6_baseline": True,
+                        "m6_config": {**valid_m6, "mad_floor_by_feature": {"v_a_rms": bad_floor}},
+                    },
+                    anomaly_baseline_spec=valid_baseline,
+                ),
+            )
+            self.assertEqual(c_fl, 400)
+            self.assertEqual(r_fl["error_code"], "VALIDATION_ERROR")
+
+        # MAD == 0 without floor -> safe INSUFFICIENT_EVIDENCE, 0 events
+        mad_zero_base = {
+            **valid_baseline,
+            "feature_stats": {
+                "v_a_rms": {**valid_baseline["feature_stats"]["v_a_rms"], "mad": 0.0}
+            },
+        }
+        c_mz, r_mz = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                include_records=False,
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                anomaly_baseline_spec=mad_zero_base,
+            ),
+        )
+        self.assertEqual(c_mz, 200)
+        mz_st = r_mz["result"]["anomaly_assessment"]["detector_statuses"]["M6_BASELINE_MAD"]
+        self.assertEqual(mz_st["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(mz_st["event_count"], 0)
+
+        # Unit mismatch (A vs V) -> safe INSUFFICIENT_EVIDENCE, 0 events
+        unit_mm_base = {
+            **valid_baseline,
+            "feature_stats": {
+                "v_a_rms": {**valid_baseline["feature_stats"]["v_a_rms"], "unit": "A"}
+            },
+        }
+        c_um, r_um = handler.handle_run_pipeline(
+            headers=self.headers,
+            body=_base_api_body(
+                include_records=False,
+                anomaly_mode="configured_detectors",
+                anomaly_config={"enable_m6_baseline": True, "m6_config": valid_m6},
+                anomaly_baseline_spec=unit_mm_base,
+            ),
+        )
+        self.assertEqual(c_um, 200)
+        um_st = r_um["result"]["anomaly_assessment"]["detector_statuses"]["M6_BASELINE_MAD"]
+        self.assertEqual(um_st["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(um_st["event_count"], 0)
+
     def test_rss_helper_reports_positive_or_unavailable_never_fake_zero(self) -> None:
         snap = read_process_rss()
         if snap.available:

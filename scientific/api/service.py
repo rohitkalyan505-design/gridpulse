@@ -10,13 +10,17 @@ GridPulse — Python Scientific Engine Service Bridge (Stage 5.5 / 5.9 Hardened)
 from datetime import datetime, timezone
 import hmac
 import json
-from typing import Any, Dict, Optional, Tuple
+import math
+from typing import Any, Dict, Optional, Set, Tuple
 
 from scientific.anomaly.contracts import (
+    AnomalyBaselineSpec,
     AnomalyDetectionConfig,
+    BaselineDetectorConfig,
     ConsistencyDetectorConfig,
     DriftDetectorConfig,
     ExcursionDetectorConfig,
+    FeatureBaselineStats,
     RateLimitRule,
     RateOfChangeDetectorConfig,
     TelemetryIntegrityConfig,
@@ -29,7 +33,13 @@ from scientific.api.storage import (
     StorageIntegrityError,
 )
 from scientific.contracts.asset import OperationalLimits, TransformerAssetSpec
-from scientific.contracts.enums import CoolingType, InsulationClass, WindingMaterial
+from scientific.contracts.enums import (
+    CoolingType,
+    EvidenceClassification,
+    InsulationClass,
+    ParameterSourceClass,
+    WindingMaterial,
+)
 from scientific.decisions.contracts import (
     DecisionPolicyConfig,
     OperationalContext,
@@ -53,9 +63,207 @@ _ALLOWED_OP_CTX_KEYS = frozenset({
 _ALLOWED_ANOMALY_MODES = frozenset({"m5_integrity_only", "configured_detectors"})
 
 
+_ALLOWED_BASELINE_SPEC_KEYS = frozenset({
+    "baseline_id",
+    "asset_id",
+    "feature_names",
+    "anomaly_threshold",
+    "drift_sensitivity",
+    "model_metadata",
+    "baseline_window_start",
+    "baseline_window_end",
+    "feature_stats",
+    "min_baseline_samples",
+    "source_class",
+    "is_verified",
+    "source_pipeline_version",
+    "source_config_digest",
+})
+
+_ALLOWED_FEATURE_STATS_KEYS = frozenset({
+    "feature_name",
+    "unit",
+    "median",
+    "mad",
+    "sample_count",
+    "evidence",
+    "iqr",
+    "min_value",
+    "max_value",
+})
+
+
+_MAX_METADATA_DEPTH = 64
+
+
+def _validate_strict_json_value(
+    value: Any,
+    path: str,
+    *,
+    active_ids: Set[int],
+    depth: int,
+) -> Any:
+    """
+    Strictly validates RFC 8259 JSON-compatible metadata recursively WITHOUT
+    invoking _to_json_compatible() (which tags NaN/Infinity as {"$number": ...}).
+    Rejects non-finite floats, unsupported types, non-string dict keys,
+    excessive nesting, and circular references.
+    """
+    if depth > _MAX_METADATA_DEPTH:
+        raise ServiceValidationError(
+            f"{path} exceeds maximum nesting depth ({_MAX_METADATA_DEPTH})."
+        )
+    if value is None or type(value) is bool or type(value) is int or type(value) is str:
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ServiceValidationError(
+                f"{path} contains non-finite float value {value!r}; NaN/Infinity are rejected."
+            )
+        return value
+    obj_id = id(value)
+    if type(value) is list:
+        if obj_id in active_ids:
+            raise ServiceValidationError(f"{path} contains a circular reference.")
+        active_ids.add(obj_id)
+        try:
+            return [
+                _validate_strict_json_value(
+                    item,
+                    f"{path}[{idx}]",
+                    active_ids=active_ids,
+                    depth=depth + 1,
+                )
+                for idx, item in enumerate(value)
+            ]
+        finally:
+            active_ids.discard(obj_id)
+    if type(value) is dict:
+        if obj_id in active_ids:
+            raise ServiceValidationError(f"{path} contains a circular reference.")
+        active_ids.add(obj_id)
+        try:
+            out: Dict[str, Any] = {}
+            for k, v in value.items():
+                if type(k) is not str:
+                    raise ServiceValidationError(
+                        f"{path} keys must be exact built-in strings, got {type(k).__name__}."
+                    )
+                if depth == 0 and (not k or k != k.strip()):
+                    raise ServiceValidationError(
+                        f"{path} top-level keys must be non-empty trimmed strings, got {k!r}."
+                    )
+                out[k] = _validate_strict_json_value(
+                    v,
+                    f"{path}.{k}",
+                    active_ids=active_ids,
+                    depth=depth + 1,
+                )
+            return out
+        finally:
+            active_ids.discard(obj_id)
+    raise ServiceValidationError(
+        f"{path} contains unsupported value type {type(value).__name__}."
+    )
+
+
+def _parse_strict_model_metadata(raw: Any) -> Dict[str, Any]:
+    if raw is None:
+        raise ServiceValidationError("anomaly_baseline_spec.model_metadata must be a JSON object.")
+    if type(raw) is not dict:
+        raise ServiceValidationError("anomaly_baseline_spec.model_metadata must be a JSON object.")
+    validated = _validate_strict_json_value(
+        raw,
+        "anomaly_baseline_spec.model_metadata",
+        active_ids=set(),
+        depth=0,
+    )
+    # Final defense-in-depth serialization check under strict RFC 8259
+    json.dumps(validated, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return validated
+
+
+def _parse_anomaly_baseline_spec(data: Any) -> AnomalyBaselineSpec:
+    if not isinstance(data, dict):
+        raise ServiceValidationError("anomaly_baseline_spec must be a JSON object.")
+    unknown = sorted(set(data.keys()) - _ALLOWED_BASELINE_SPEC_KEYS)
+    if unknown:
+        raise ServiceValidationError(
+            f"Unsupported anomaly_baseline_spec field(s): {', '.join(unknown)}."
+        )
+    raw_stats = data.get("feature_stats")
+    if not isinstance(raw_stats, dict):
+        raise ServiceValidationError("anomaly_baseline_spec.feature_stats must be a JSON object.")
+
+    parsed_stats: Dict[str, FeatureBaselineStats] = {}
+    for feat_key, stats_obj in raw_stats.items():
+        if not isinstance(feat_key, str) or not isinstance(stats_obj, dict):
+            raise ServiceValidationError(
+                f"anomaly_baseline_spec.feature_stats[{feat_key!r}] must be a JSON object."
+            )
+        unknown_s = sorted(set(stats_obj.keys()) - _ALLOWED_FEATURE_STATS_KEYS)
+        if unknown_s:
+            raise ServiceValidationError(
+                f"Unsupported feature_stats[{feat_key!r}] field(s): {', '.join(unknown_s)}."
+            )
+        try:
+            ev = EvidenceClassification(stats_obj.get("evidence", EvidenceClassification.INFERRED.value))
+            parsed_stats[feat_key] = FeatureBaselineStats(
+                feature_name=stats_obj["feature_name"],
+                unit=stats_obj["unit"],
+                median=stats_obj["median"],
+                mad=stats_obj["mad"],
+                sample_count=stats_obj["sample_count"],
+                evidence=ev,
+                iqr=stats_obj.get("iqr"),
+                min_value=stats_obj.get("min_value"),
+                max_value=stats_obj.get("max_value"),
+            )
+        except (KeyError, TypeError, ValueError) as ex:
+            raise ServiceValidationError(f"Invalid feature_stats[{feat_key!r}]: {ex}") from ex
+
+    try:
+        win_start = (
+            _parse_strict_utc(data["baseline_window_start"], "anomaly_baseline_spec.baseline_window_start")
+            if data.get("baseline_window_start") is not None
+            else None
+        )
+        win_end = (
+            _parse_strict_utc(data["baseline_window_end"], "anomaly_baseline_spec.baseline_window_end")
+            if data.get("baseline_window_end") is not None
+            else None
+        )
+        src_cls = ParameterSourceClass(data.get("source_class", ParameterSourceClass.UNKNOWN.value))
+        raw_metadata = data["model_metadata"] if "model_metadata" in data else {}
+        validated_metadata = _parse_strict_model_metadata(raw_metadata)
+        return AnomalyBaselineSpec(
+            baseline_id=data["baseline_id"],
+            asset_id=data["asset_id"],
+            feature_names=list(data.get("feature_names", [])),
+            anomaly_threshold=data.get("anomaly_threshold", 3.0),
+            drift_sensitivity=data.get("drift_sensitivity", 0.05),
+            model_metadata=validated_metadata,
+            baseline_window_start=win_start,
+            baseline_window_end=win_end,
+            feature_stats=parsed_stats,
+            min_baseline_samples=data.get("min_baseline_samples"),
+            source_class=src_cls,
+            is_verified=_require_strict_bool(data, "is_verified", default=False),
+            source_pipeline_version=data.get("source_pipeline_version"),
+            source_config_digest=data.get("source_config_digest"),
+        )
+    except ServiceValidationError:
+        raise
+    except (KeyError, TypeError, ValueError) as ex:
+        raise ServiceValidationError(f"Invalid anomaly_baseline_spec: {ex}") from ex
+
+
 def _parse_optional_anomaly_config(
     body: Dict[str, Any],
-) -> Tuple[Optional[AnomalyDetectionConfig], str, Tuple[str, ...]]:
+    *,
+    asset_spec: Optional[TransformerAssetSpec],
+    raw_telemetry: Dict[str, Any],
+) -> Tuple[Optional[AnomalyDetectionConfig], Optional[AnomalyBaselineSpec], str, Tuple[str, ...]]:
     """Parses explicit anomaly detection configuration without silently claiming full M1-M7."""
     anomaly_mode = body.get("anomaly_mode", "m5_integrity_only")
     if not isinstance(anomaly_mode, str) or anomaly_mode not in _ALLOWED_ANOMALY_MODES:
@@ -69,11 +277,16 @@ def _parse_optional_anomaly_config(
                 "anomaly_config must be omitted or null when anomaly_mode='m5_integrity_only'. "
                 "Use anomaly_mode='configured_detectors' to supply custom detector configuration."
             )
+        if "anomaly_baseline_spec" in body and body["anomaly_baseline_spec"] is not None:
+            raise ServiceValidationError(
+                "anomaly_baseline_spec must be omitted or null when anomaly_mode='m5_integrity_only'."
+            )
         return (
             AnomalyDetectionConfig(
                 enable_m5_telemetry_integrity=True,
                 m5_config=TelemetryIntegrityConfig(),
             ),
+            None,
             "M5_TELEMETRY_INTEGRITY_ONLY",
             ("M5_TELEMETRY_INTEGRITY",),
         )
@@ -89,6 +302,7 @@ def _parse_optional_anomaly_config(
         "enable_m3_consistency",
         "enable_m4_thermal_residual",
         "enable_m5_telemetry_integrity",
+        "enable_m6_baseline",
         "enable_m7_drift",
         "include_suspect_in_monitoring",
         "m1_config",
@@ -96,6 +310,7 @@ def _parse_optional_anomaly_config(
         "m3_config",
         "m4_config",
         "m5_config",
+        "m6_config",
         "m7_config",
     }
     unknown = sorted(set(raw_cfg.keys()) - allowed_keys)
@@ -109,10 +324,24 @@ def _parse_optional_anomaly_config(
     en_m3 = _require_strict_bool(raw_cfg, "enable_m3_consistency", default=False)
     en_m4 = _require_strict_bool(raw_cfg, "enable_m4_thermal_residual", default=False)
     en_m5 = _require_strict_bool(raw_cfg, "enable_m5_telemetry_integrity", default=False)
+    en_m6 = _require_strict_bool(raw_cfg, "enable_m6_baseline", default=False)
     en_m7 = _require_strict_bool(raw_cfg, "enable_m7_drift", default=False)
     inc_suspect = _require_strict_bool(raw_cfg, "include_suspect_in_monitoring", default=False)
 
+    has_baseline_payload = (
+        "anomaly_baseline_spec" in body and body["anomaly_baseline_spec"] is not None
+    )
+    if not en_m6 and raw_cfg.get("m6_config") is not None:
+        raise ServiceValidationError(
+            "m6_config must be omitted or null when enable_m6_baseline=false."
+        )
+    if not en_m6 and has_baseline_payload:
+        raise ServiceValidationError(
+            "anomaly_baseline_spec must be omitted or null when enable_m6_baseline=false."
+        )
+
     enabled_ids = []
+    baseline_spec: Optional[AnomalyBaselineSpec] = None
     try:
         m1_cfg = None
         if en_m1:
@@ -153,6 +382,33 @@ def _parse_optional_anomaly_config(
                 raise ServiceValidationError("m5_config must be an object or null.")
             m5_cfg = TelemetryIntegrityConfig(**(raw_m5 if raw_m5 is not None else {}))
             enabled_ids.append("M5_TELEMETRY_INTEGRITY")
+        m6_cfg = None
+        if en_m6:
+            raw_m6 = raw_cfg.get("m6_config")
+            if not isinstance(raw_m6, dict):
+                raise ServiceValidationError("m6_config object required when enable_m6_baseline=true.")
+            m6_cfg = BaselineDetectorConfig(**raw_m6)
+            if not has_baseline_payload:
+                raise ServiceValidationError(
+                    "anomaly_baseline_spec is required when enable_m6_baseline=true."
+                )
+            baseline_spec = _parse_anomaly_baseline_spec(body["anomaly_baseline_spec"])
+            if not baseline_spec.feature_stats:
+                raise ServiceValidationError(
+                    "anomaly_baseline_spec.feature_stats must not be empty when enable_m6_baseline=true."
+                )
+            tel_asset = raw_telemetry.get("asset_id")
+            if asset_spec is not None and baseline_spec.asset_id != asset_spec.asset_id:
+                raise ServiceValidationError(
+                    f"anomaly_baseline_spec.asset_id ({baseline_spec.asset_id!r}) does not match "
+                    f"asset_spec.asset_id ({asset_spec.asset_id!r})."
+                )
+            if isinstance(tel_asset, str) and tel_asset.strip() and baseline_spec.asset_id != tel_asset.strip():
+                raise ServiceValidationError(
+                    f"anomaly_baseline_spec.asset_id ({baseline_spec.asset_id!r}) does not match "
+                    f"telemetry.asset_id ({tel_asset.strip()!r})."
+                )
+            enabled_ids.append("M6_BASELINE_MAD")
         m7_cfg = None
         if en_m7:
             if not isinstance(raw_cfg.get("m7_config"), dict):
@@ -171,6 +427,7 @@ def _parse_optional_anomaly_config(
             enable_m3_consistency=en_m3,
             enable_m4_thermal_residual=en_m4,
             enable_m5_telemetry_integrity=en_m5,
+            enable_m6_baseline=en_m6,
             enable_m7_drift=en_m7,
             include_suspect_in_monitoring=inc_suspect,
             m1_config=m1_cfg,
@@ -178,6 +435,7 @@ def _parse_optional_anomaly_config(
             m3_config=m3_cfg,
             m4_config=m4_cfg,
             m5_config=m5_cfg,
+            m6_config=m6_cfg,
             m7_config=m7_cfg,
         )
     except ServiceValidationError:
@@ -185,7 +443,7 @@ def _parse_optional_anomaly_config(
     except (TypeError, ValueError) as ex:
         raise ServiceValidationError(f"Invalid anomaly_config: {ex}") from ex
 
-    return cfg, "CONFIGURED_SUBSET", tuple(enabled_ids)
+    return cfg, baseline_spec, "CONFIGURED_SUBSET", tuple(enabled_ids)
 
 
 class ServiceAuthError(PermissionError):
@@ -430,17 +688,31 @@ class ScientificServiceHandler:
                 body.get("decision_page_index", 0), "decision_page_index", min_value=0, allow_none=False
             )
 
-            # H-02E / Stage 6.2: Explicit anomaly scope — never silently imply all M1–M7 detectors ran
+            # H-02E / Stage 6.2 / Stage 7B: Explicit anomaly scope — never silently drop M6 or imply full M1–M7
             anom_cfg: Optional[AnomalyDetectionConfig] = None
+            anom_baseline: Optional[AnomalyBaselineSpec] = None
             anomaly_scope = "DISABLED"
             enabled_detectors: Tuple[str, ...] = ()
             if enable_anomaly:
-                anom_cfg, anomaly_scope, enabled_detectors = _parse_optional_anomaly_config(body)
+                anom_cfg, anom_baseline, anomaly_scope, enabled_detectors = _parse_optional_anomaly_config(
+                    body,
+                    asset_spec=asset_spec,
+                    raw_telemetry=raw_telemetry,
+                )
+            elif (
+                ("anomaly_config" in body and body["anomaly_config"] is not None)
+                or ("anomaly_baseline_spec" in body and body["anomaly_baseline_spec"] is not None)
+            ):
+                raise ServiceValidationError(
+                    "anomaly_config and anomaly_baseline_spec must be omitted or null when "
+                    "enable_anomaly_detection=false."
+                )
 
             config = ScientificPipelineConfig(
                 execution_timestamp=exec_ts,
                 asset_spec=asset_spec,
                 anomaly_config=anom_cfg,
+                anomaly_baseline_spec=anom_baseline,
                 decision_policy=decision_policy,
                 decision_operational_context=op_ctx,
                 decision_tenant_id=tenant_id if decision_policy is not None else None,
