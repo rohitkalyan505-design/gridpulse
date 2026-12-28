@@ -84,9 +84,9 @@ export default function LoginPage() {
             <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 space-y-1">
               <p className="font-semibold">Required to enable live Firebase Authentication:</p>
               <ul className="list-disc list-inside space-y-0.5">
-                <li>Install `firebase` and `firebase-admin` packages.</li>
-                <li>Configure real project keys in `.env.local` (never commit secrets).</li>
-                <li>Assign tenant custom claims (`tenantId`, `role`) via trusted admin script.</li>
+                <li>Install <code className="font-mono">firebase</code> and <code className="font-mono">firebase-admin</code> packages.</li>
+                <li>Configure real project keys in <code className="font-mono">.env.local</code> (never commit secrets).</li>
+                <li>Assign tenant custom claims (<code className="font-mono">tenantId</code>, <code className="font-mono">role</code>) via trusted admin script.</li>
               </ul>
             </div>
           </div>

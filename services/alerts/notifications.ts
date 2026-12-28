@@ -10,12 +10,17 @@ export interface NotificationMessage {
   priority: string;
   summary: string;
   recipientRef: string;
+  dedupeKey?: string;
 }
 
 export interface NotificationDeliveryReceipt {
   delivered: boolean;
   provider: string;
   reason: string;
+  providerMessageId?: string;
+  httpStatus?: number;
+  retryAfterSeconds?: number;
+  suppressed?: boolean;
 }
 
 export interface NotificationAdapter {

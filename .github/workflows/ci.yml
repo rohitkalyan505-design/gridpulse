@@ -20,6 +20,10 @@ jobs:
           python-version: "3.12"
       - name: Run Python scientific unit tests
         run: python -m unittest discover -s scientific/tests -p "test_*.py" -v
+      - name: Run pinned anomaly digest verification
+        run: python -m unittest scientific.tests.test_anomaly_engine -v
+      - name: Run deterministic synthetic scenario suite
+        run: python -m scientific.scenarios.runner
       - name: Verify RSS benchmark helper executes safely
         run: python -c "from scientific.benchmarks import read_process_rss; print(read_process_rss())"
 

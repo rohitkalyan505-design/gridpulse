@@ -92,13 +92,16 @@ export function EmptyStatePanel({
       : kind === 'insufficient'
         ? 'border-amber-200 bg-amber-50/60'
         : 'border-[#dde3ee] bg-white';
+  const showHealthCaveat = kind === 'no_data' || kind === 'insufficient';
   return (
     <div className={`rounded-xl border p-8 text-center ${tone}`}>
-      <h3 className="text-base font-semibold text-[#0e1f3d]">{title}</h3>
+      <h2 className="text-base font-semibold text-[#0e1f3d]">{title}</h2>
       <p className="mx-auto mt-2 max-w-xl text-sm text-[#52607a]">{detail}</p>
-      <p className="mt-3 text-xs font-medium text-[#6347f5]">
-        Absence of recommendations does not indicate that an asset is healthy.
-      </p>
+      {showHealthCaveat ? (
+        <p className="mt-3 text-xs font-medium text-[#6347f5]">
+          Absence of recommendations does not indicate that an asset is healthy.
+        </p>
+      ) : null}
     </div>
   );
 }

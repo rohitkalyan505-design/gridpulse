@@ -27,6 +27,12 @@ from scientific.anomaly.contracts import (
     ThermalResidualConfig,
 )
 from scientific.anomaly.serialization import AuditArtifactStore
+from scientific.api.ingest import (
+    ApiKeyLookupProtocol,
+    DEFAULT_LIVE_INGEST_MAX_BYTES,
+    IdempotencyStoreProtocol,
+    LiveIngestHandler,
+)
 from scientific.api.storage import (
     StorageConflictError,
     StorageConfigurationError,
@@ -40,10 +46,16 @@ from scientific.contracts.enums import (
     ParameterSourceClass,
     WindingMaterial,
 )
+from scientific.contracts.issues import TelemetryValidationError
 from scientific.decisions.contracts import (
     DecisionPolicyConfig,
     OperationalContext,
     RecommendationActionType,
+)
+from scientific.ingestion.csv_adapter import (
+    CsvColumnMapping,
+    CsvIngestionConfig,
+    parse_csv_telemetry,
 )
 from scientific.pipeline.contracts import ScientificPipelineConfig
 from scientific.pipeline.runner import run_scientific_pipeline
@@ -61,6 +73,124 @@ _ALLOWED_OP_CTX_KEYS = frozenset({
 })
 
 _ALLOWED_ANOMALY_MODES = frozenset({"m5_integrity_only", "configured_detectors"})
+
+# Stage 8K (J-01 / J-02): Explicit streaming HTTP body limits
+DEFAULT_PIPELINE_JSON_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB
+DEFAULT_CSV_RAW_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB raw CSV (matches csv_adapter.py)
+DEFAULT_CSV_ENVELOPE_MAX_BYTES = 12 * 1024 * 1024  # 12 MiB backward-compat JSON envelope
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when a streamed HTTP request body exceeds its configured byte limit."""
+
+
+async def _read_bounded_request_bytes(request: Any, max_bytes: int) -> bytes:
+    """
+    Reads an async Starlette/FastAPI-style request stream while enforcing max_bytes
+    BEFORE buffering the complete body in memory. Does not trust Content-Length alone.
+    """
+    headers = getattr(request, "headers", None) or {}
+    norm_headers = {str(k).lower(): str(v) for k, v in dict(headers).items()}
+    raw_len = norm_headers.get("content-length")
+    if raw_len is not None and raw_len.strip().isdigit():
+        if int(raw_len.strip()) > max_bytes:
+            raise PayloadTooLargeError(
+                f"Request body exceeds maximum allowed size of {max_bytes} bytes."
+            )
+
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise PayloadTooLargeError(
+                f"Request body exceeds maximum allowed size of {max_bytes} bytes."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_bounded_json_body(request: Any, max_bytes: int) -> Dict[str, Any]:
+    raw_bytes = await _read_bounded_request_bytes(request, max_bytes)
+    if not raw_bytes:
+        raise ServiceValidationError("Request body must be a non-empty JSON object.")
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as ex:
+        raise ServiceValidationError(f"Request body must be valid UTF-8: {ex}") from ex
+    if not text.strip():
+        raise ServiceValidationError("Request body must be a non-empty JSON object.")
+    try:
+        parsed = json.loads(text)
+    except ValueError as ex:
+        raise ServiceValidationError(f"Malformed JSON request body: {ex}") from ex
+    if not isinstance(parsed, dict):
+        raise ServiceValidationError("Request body must be a JSON object.")
+    return parsed
+
+
+def _parse_header_bool(raw_val: Optional[str], field_name: str, *, default: bool) -> bool:
+    if raw_val is None or raw_val.strip() == "":
+        return default
+    low = raw_val.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    raise ServiceValidationError(f"{field_name} header must be 'true' or 'false'.")
+
+
+async def _parse_csv_bridge_request(request: Any) -> Dict[str, Any]:
+    """
+    Accepts either:
+    - Raw `text/csv` (max 10 MiB, zero JSON escaping overhead) with explicit
+      `x-gridpulse-*` metadata headers, OR
+    - Backward-compatible `application/json` envelope (max 12 MiB).
+    """
+    headers = getattr(request, "headers", None) or {}
+    norm = {str(k).lower(): str(v) for k, v in dict(headers).items()}
+    ctype = norm.get("content-type", "").split(";", 1)[0].strip().lower()
+
+    if ctype == "text/csv":
+        raw_bytes = await _read_bounded_request_bytes(request, DEFAULT_CSV_RAW_MAX_BYTES)
+        if not raw_bytes:
+            raise ServiceValidationError("Raw text/csv request body must not be empty.")
+        try:
+            raw_csv = raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as ex:
+            raise ServiceValidationError(f"Raw CSV body must be valid UTF-8: {ex}") from ex
+
+        raw_mapping_hdr = norm.get("x-gridpulse-mapping")
+        if not raw_mapping_hdr:
+            raise ServiceValidationError("Missing required x-gridpulse-mapping header.")
+        try:
+            mapping = json.loads(raw_mapping_hdr)
+        except ValueError as ex:
+            raise ServiceValidationError(f"Malformed x-gridpulse-mapping JSON header: {ex}") from ex
+
+        raw_interval_hdr = norm.get("x-gridpulse-interval-seconds")
+        if raw_interval_hdr is None or not raw_interval_hdr.strip():
+            raise ServiceValidationError("Missing required x-gridpulse-interval-seconds header.")
+        try:
+            nominal_interval = float(raw_interval_hdr.strip())
+        except ValueError as ex:
+            raise ServiceValidationError("x-gridpulse-interval-seconds must be a positive number.") from ex
+
+        return {
+            "tenant_id": norm.get("x-gridpulse-tenant-id") or None,
+            "expected_asset_id": norm.get("x-gridpulse-asset-id"),
+            "nominal_interval_seconds": nominal_interval,
+            "raw_csv": raw_csv,
+            "mapping": mapping,
+            "strict": _parse_header_bool(norm.get("x-gridpulse-strict"), "x-gridpulse-strict", default=False),
+            "strict_headers": _parse_header_bool(
+                norm.get("x-gridpulse-strict-headers"), "x-gridpulse-strict-headers", default=True
+            ),
+        }
+
+    return await _read_bounded_json_body(request, DEFAULT_CSV_ENVELOPE_MAX_BYTES)
 
 
 _ALLOWED_BASELINE_SPEC_KEYS = frozenset({
@@ -769,10 +899,142 @@ class ScientificServiceHandler:
                 "message": "Scientific execution failed safely.",
             }
 
+    def handle_ingest_csv(
+        self,
+        *,
+        headers: Dict[str, str],
+        body: Dict[str, Any],
+    ) -> Tuple[int, Dict[str, Any]]:
+        """
+        Provider-independent HTTP bridge handler for offline CSV telemetry intake (Stage 8I, H8-02).
+        Reuses scientific.ingestion.csv_adapter.parse_csv_telemetry() verbatim.
+        Does NOT claim durable persistence (persistence_status='NONE_DEVELOPMENT_ONLY').
+        """
+        try:
+            norm_headers = {str(k).lower(): v for k, v in headers.items()} if isinstance(headers, dict) else {}
+            self.verify_api_key(norm_headers.get("x-gridpulse-service-key"))
+
+            if not isinstance(body, dict):
+                raise ServiceValidationError("Request body must be a JSON object.")
+
+            raw_csv = body.get("raw_csv")
+            if not isinstance(raw_csv, str) or not raw_csv:
+                raise ServiceValidationError("raw_csv must be a non-empty UTF-8 CSV string.")
+            try:
+                raw_csv_bytes = raw_csv.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as ex:
+                raise ServiceValidationError(f"raw_csv must be valid UTF-8: {ex}") from ex
+            if len(raw_csv_bytes) > DEFAULT_CSV_RAW_MAX_BYTES:
+                return 413, {
+                    "ok": False,
+                    "error_code": "PAYLOAD_TOO_LARGE",
+                    "message": f"raw_csv exceeds maximum allowed size of {DEFAULT_CSV_RAW_MAX_BYTES} bytes.",
+                }
+
+            expected_asset_id = body.get("expected_asset_id")
+            if not isinstance(expected_asset_id, str) or not expected_asset_id.strip():
+                raise ServiceValidationError("expected_asset_id must be a non-empty string.")
+
+            tenant_id = body.get("tenant_id")
+            if tenant_id is not None and (not isinstance(tenant_id, str) or not tenant_id.strip()):
+                raise ServiceValidationError("tenant_id must be a non-empty string or null.")
+
+            nominal_interval = body.get("nominal_interval_seconds")
+            if (
+                isinstance(nominal_interval, bool)
+                or not isinstance(nominal_interval, (int, float))
+                or not math.isfinite(float(nominal_interval))
+                or float(nominal_interval) <= 0.0
+            ):
+                raise ServiceValidationError(
+                    "nominal_interval_seconds must be a strictly positive finite number."
+                )
+
+            strict = _require_strict_bool(body, "strict", default=False)
+            strict_headers = _require_strict_bool(body, "strict_headers", default=True)
+
+            raw_mapping = body.get("mapping")
+            if not isinstance(raw_mapping, dict):
+                raise ServiceValidationError("mapping must be a JSON object.")
+
+            try:
+                mapping = CsvColumnMapping(
+                    asset_id_column=raw_mapping.get("asset_id_column"),  # type: ignore[arg-type]
+                    timestamp_column=raw_mapping.get("timestamp_column"),  # type: ignore[arg-type]
+                    measurement_columns=raw_mapping.get("measurement_columns"),  # type: ignore[arg-type]
+                    unit_map=raw_mapping.get("unit_map"),  # type: ignore[arg-type]
+                    sensor_id_columns=raw_mapping.get("sensor_id_columns") or {},
+                    status_flag_columns=raw_mapping.get("status_flag_columns") or {},
+                    default_sensor_ids=raw_mapping.get("default_sensor_ids") or {},
+                    source_utc_offset=raw_mapping.get("source_utc_offset"),
+                )
+                config = CsvIngestionConfig(
+                    nominal_interval_seconds=float(nominal_interval),
+                    strict=strict,
+                    strict_headers=strict_headers,
+                    expected_asset_id=expected_asset_id,
+                )
+            except (TypeError, ValueError) as ex:
+                raise ServiceValidationError(f"Invalid CSV mapping or config: {ex}") from ex
+
+            result = parse_csv_telemetry(raw_csv, mapping, config)
+
+            serialized_issues = [
+                {
+                    "stage": iss.stage,
+                    "severity": iss.severity.value,
+                    "code": iss.code,
+                    "message": iss.message,
+                    "field_name": iss.field_name,
+                    "timestamp": iss.timestamp.isoformat() if iss.timestamp is not None else None,
+                }
+                for iss in result.issues
+            ]
+            if result.rows_accepted == 0:
+                intake_status = "REJECTED"
+            elif result.rows_rejected > 0 or result.issues:
+                intake_status = "PARTIALLY_ACCEPTED"
+            else:
+                intake_status = "ACCEPTED"
+
+            return 200, {
+                "ok": True,
+                "persistence_status": "NONE_DEVELOPMENT_ONLY",
+                "intake_status": intake_status,
+                "tenant_id": tenant_id,
+                "asset_id": expected_asset_id,
+                "raw_source_sha256": result.raw_source_sha256,
+                "rows_processed": result.rows_processed,
+                "rows_accepted": result.rows_accepted,
+                "rows_rejected": result.rows_rejected,
+                "unmapped_headers": list(result.unmapped_headers),
+                "issues": serialized_issues,
+            }
+        except ServiceAuthError:
+            return 401, {
+                "ok": False,
+                "error_code": "UNAUTHORIZED",
+                "message": "Invalid or missing service credentials.",
+            }
+        except TelemetryValidationError as ex:
+            return 400, {"ok": False, "error_code": "CSV_VALIDATION_ERROR", "message": str(ex)}
+        except ServiceValidationError as ex:
+            return 400, {"ok": False, "error_code": "VALIDATION_ERROR", "message": str(ex)}
+        except Exception:
+            return 500, {
+                "ok": False,
+                "error_code": "INTERNAL_ERROR",
+                "message": "CSV ingestion failed safely.",
+            }
+
 
 def create_fastapi_app(
     service_api_key: str,
     artifact_store: Optional[AuditArtifactStore] = None,
+    *,
+    ingest_key_store: Optional[ApiKeyLookupProtocol] = None,
+    ingest_idempotency_store: Optional[IdempotencyStoreProtocol] = None,
+    ingest_key_pepper: str = "",
 ) -> Any:
     """Optional FastAPI app factory; requires fastapi/uvicorn installed in runtime."""
     try:
@@ -784,32 +1046,115 @@ def create_fastapi_app(
             "separately to serve the HTTP bridge."
         ) from ex
 
-    app = FastAPI(title="GridPulse Scientific Engine Bridge", version="5.9.0")
+    app = FastAPI(title="GridPulse Scientific Engine Bridge", version="9.0.0")
     handler = ScientificServiceHandler(
         service_api_key=service_api_key,
         artifact_store=artifact_store,
     )
+    ingest_handler = LiveIngestHandler(
+        key_store=ingest_key_store,
+        idempotency_store=ingest_idempotency_store,
+        key_pepper=ingest_key_pepper,
+    )
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
-        return {"ok": True, "service": "gridpulse-scientific", "version": "5.9.0"}
+        return {
+            "ok": True,
+            "service": "gridpulse-scientific",
+            "version": "9.0.0",
+            "ingest_key_store_configured": bool(
+                ingest_key_store is not None and getattr(ingest_key_store, "configured", True)
+            ),
+        }
 
     @app.post("/v1/pipeline/run")
     async def run_pipeline_endpoint(request: Request) -> JSONResponse:
         try:
-            body = await request.json()
-        except Exception:
+            body = await _read_bounded_json_body(request, DEFAULT_PIPELINE_JSON_MAX_BYTES)
+        except PayloadTooLargeError as ex:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "ok": False,
+                    "error_code": "PAYLOAD_TOO_LARGE",
+                    "message": str(ex),
+                },
+            )
+        except ServiceValidationError as ex:
             return JSONResponse(
                 status_code=400,
                 content={
                     "ok": False,
                     "error_code": "VALIDATION_ERROR",
-                    "message": "Malformed JSON request body.",
+                    "message": str(ex),
                 },
             )
         status_code, payload = handler.handle_run_pipeline(
             headers=dict(request.headers),
             body=body,
+        )
+        return JSONResponse(status_code=status_code, content=payload)
+
+    @app.post("/v1/ingestion/csv")
+    async def ingest_csv_endpoint(request: Request) -> JSONResponse:
+        try:
+            body = await _parse_csv_bridge_request(request)
+        except PayloadTooLargeError as ex:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "ok": False,
+                    "error_code": "PAYLOAD_TOO_LARGE",
+                    "message": str(ex),
+                },
+            )
+        except ServiceValidationError as ex:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error_code": "VALIDATION_ERROR",
+                    "message": str(ex),
+                },
+            )
+        status_code, payload = handler.handle_ingest_csv(
+            headers=dict(request.headers),
+            body=body,
+        )
+        return JSONResponse(status_code=status_code, content=payload)
+
+    @app.post("/v1/ingest")
+    async def live_ingest_endpoint(request: Request) -> JSONResponse:
+        try:
+            raw_bytes = await _read_bounded_request_bytes(request, DEFAULT_LIVE_INGEST_MAX_BYTES)
+            if not raw_bytes:
+                raise ServiceValidationError("Request body must be a non-empty JSON object.")
+            parsed = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+            if not isinstance(parsed, dict):
+                raise ServiceValidationError("Request body must be a JSON object.")
+        except PayloadTooLargeError as ex:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "ok": False,
+                    "error_code": "PAYLOAD_TOO_LARGE",
+                    "message": str(ex),
+                },
+            )
+        except (ServiceValidationError, UnicodeDecodeError, ValueError) as ex:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error_code": "VALIDATION_ERROR",
+                    "message": f"Invalid live ingestion JSON payload: {ex}",
+                },
+            )
+        status_code, payload = ingest_handler.handle_ingest(
+            headers=dict(request.headers),
+            body=parsed,
+            raw_body_byte_length=len(raw_bytes),
         )
         return JSONResponse(status_code=status_code, content=payload)
 

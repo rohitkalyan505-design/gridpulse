@@ -62,7 +62,7 @@ export function AppShell({
             </div>
           </div>
         </div>
-        <nav className="p-3 flex lg:flex-col gap-1 overflow-x-auto">
+        <nav className="p-3 flex flex-wrap lg:flex-col lg:flex-nowrap gap-1">
           {NAV_ITEMS.map((item) => {
             const active =
               item.href === '/' ? pathname === '/' : pathname === item.href || pathname.startsWith(`${item.href}/`);

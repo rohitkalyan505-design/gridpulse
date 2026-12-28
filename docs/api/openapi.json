@@ -254,6 +254,7 @@
           { "$ref": "#/components/parameters/TenantIdQuery" },
           { "name": "assetId", "in": "query", "schema": { "type": "string" } },
           { "name": "state", "in": "query", "schema": { "type": "string" } },
+          { "name": "priority", "in": "query", "schema": { "type": "string", "enum": ["INFO", "LOW", "MEDIUM", "HIGH", "URGENT"] } },
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1 } },
           { "name": "cursor", "in": "query", "schema": { "type": "string" } }
         ],
@@ -343,13 +344,37 @@
           "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
           "409": { "description": "Workflow state conflict or idempotency collision." },
+          "413": { "description": "Request body exceeds maximum byte ceiling (64 KiB)." },
           "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/telemetry/csv": {
+      "post": {
+        "summary": "Validate and forward CSV telemetry intake (non-persistent contract)",
+        "description": "Preferred transport: raw `Content-Type: text/csv` (max 10 MiB raw UTF-8 bytes, zero JSON escaping overhead) with `x-gridpulse-asset-id`, `x-gridpulse-interval-seconds`, `x-gridpulse-mapping`, optional `x-gridpulse-strict`, and `x-gridpulse-strict-headers`. Backward-compatible `application/json` envelope (max 12 MiB envelope / 10 MiB raw CSV) has smaller effective capacity for quote/newline/control-heavy payloads. Requires CSRF check, pipeline:run permission, tenant isolation, and measurement-specific case-sensitive canonical units (Object.hasOwn guarded). Delegates parsing to Python POST /v1/ingestion/csv (parse_csv_telemetry) when configured; fails closed with 503 SCIENTIFIC_BRIDGE_NOT_CONFIGURED otherwise. Persistence is explicitly NONE_DEVELOPMENT_ONLY until Stage 8D.",
+        "security": [{ "sessionCookie": [] }, { "bearerAuth": [] }],
+        "x-csrf-protected": true,
+        "x-required-permission": "pipeline:run",
+        "x-rate-limit": { "preAuthPerMin": 60, "accountPerMin": 30 },
+        "parameters": [
+          { "$ref": "#/components/parameters/TenantIdQuery" }
+        ],
+        "responses": {
+          "200": { "description": "Bridge response with persistenceStatus=NONE_DEVELOPMENT_ONLY and rawSourceSha256." },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": { "description": "JSON envelope exceeds 12 MiB or raw csvContent exceeds 10 MiB." },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "502": { "description": "Python scientific CSV ingestion bridge unreachable." },
+          "503": { "description": "SCIENTIFIC_BRIDGE_NOT_CONFIGURED — request validated, nothing parsed or persisted." }
         }
       }
     }
   },
   "x-python-scientific-bridge": {
     "status": "OPTIONAL_UNSERVED_IN_DEFAULT_RUNTIME",
-    "note": "scientific/api/service.py defines create_fastapi_app() with GET /health and POST /v1/pipeline/run (protected by X-GridPulse-Service-Key). fastapi/uvicorn are not installed in the default environment and no HTTP report-upload endpoint exists yet."
+    "note": "scientific/api/service.py defines create_fastapi_app() with GET /health, POST /v1/pipeline/run, and POST /v1/ingestion/csv (protected by X-GridPulse-Service-Key). fastapi/uvicorn are not installed in the default environment and no durable persistence provider is configured yet."
   }
 }

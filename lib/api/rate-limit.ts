@@ -13,6 +13,10 @@
  *     2. GRIDPULSE_TRUST_PROXY_HOPS is explicitly set to a canonical decimal integer
  *        in 1..10 (no silent default to 1, no leading zeros, no decimals, no whitespace).
  *   Otherwise returns the safe shared fallback bucket ('untrusted-proxy:shared').
+ *   WARNING (SEC-02 / H8-01 OPEN): That fallback prevents header-spoofing bypasses,
+ *   but is NOT per-user protection — all unauthenticated callers share one pre-auth
+ *   bucket (residual shared-bucket DoS risk until Gate A distributed RateLimitStore
+ *   and verified proxy hop configuration are deployed).
  * - IP validation uses Node's built-in net.isIP() (no character-only regex).
  * - Valid IPv6 addresses are canonicalized via Node's standard URL parser (RFC 5952
  *   lowercase compressed form; equivalent IPv4-mapped IPv6 forms normalize identically).
@@ -21,6 +25,7 @@
 
 import crypto from 'node:crypto';
 import { isIP } from 'node:net';
+import { emitStructuredLog } from '@/lib/observability/logger';
 
 export const MAX_TRUSTED_PROXY_HOPS = 10;
 export const UNTRUSTED_PROXY_FALLBACK_KEY = 'untrusted-proxy:shared';
@@ -266,19 +271,35 @@ export function extractClientKey(request: Request, options?: ClientKeyOptions): 
   return `ip:${normalized}`;
 }
 
-export function rateLimitedResponse(result: RateLimitResult, message: string): Response {
+export function rateLimitedResponse(
+  result: RateLimitResult,
+  message: string,
+  context?: { requestId?: string; route?: string },
+): Response {
+  const errorCode = result.overflowed ? 'RATE_LIMIT_CAPACITY' : 'RATE_LIMITED';
+  const headers: Record<string, string> = {
+    'Retry-After': String(result.retryAfterSeconds),
+    'Cache-Control': 'no-store',
+  };
+  if (context?.requestId) {
+    headers['x-request-id'] = context.requestId;
+    emitStructuredLog('warn', 'api.rate_limited', {
+      requestId: context.requestId,
+      route: context.route,
+      status: 429,
+      errorCode,
+      metadata: { retryAfterSeconds: result.retryAfterSeconds, overflowed: Boolean(result.overflowed) },
+    });
+  }
   return Response.json(
     {
       ok: false,
-      error_code: result.overflowed ? 'RATE_LIMIT_CAPACITY' : 'RATE_LIMITED',
+      error_code: errorCode,
       message,
     },
     {
       status: 429,
-      headers: {
-        'Retry-After': String(result.retryAfterSeconds),
-        'Cache-Control': 'no-store',
-      },
+      headers,
     },
   );
 }

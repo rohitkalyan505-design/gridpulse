@@ -12,10 +12,18 @@
 
 import crypto from 'node:crypto';
 import { getFirebaseConfigStatus } from '@/lib/firebase/config';
+import {
+  createSupabaseMembershipResolver,
+  getSupabaseAuthConfigStatus,
+  SupabaseAuthProvider,
+  SupabaseSessionRevocationStore,
+} from '@/lib/supabase/auth';
+import type { SessionRevocationStore } from '@/lib/ports/contracts';
 import { isUserRole, type VerifiedActor, type UserRole } from '@/lib/permissions/roles';
 
 export const SESSION_COOKIE_NAME = 'gp_session';
 export const MAX_FUTURE_IAT_SKEW_SECONDS = 60;
+const SAFE_JTI_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 
 export class AuthenticationError extends Error {
   readonly code: 'UNAUTHENTICATED' | 'AUTH_NOT_CONFIGURED' | 'SESSION_EXPIRED';
@@ -38,6 +46,7 @@ export interface SignedSessionPayload {
   email: string | null;
   tenantId: string;
   role: UserRole;
+  jti?: string; // unique token ID for server-side revocation (S9-AUTH-01)
   iat: number; // unix seconds
   exp: number; // unix seconds
 }
@@ -64,11 +73,16 @@ export function createSignedSessionToken(
   if (!Number.isFinite(now) || !Number.isFinite(ttl) || ttl <= 0) {
     throw new Error('Session timestamps must be finite and ttlSeconds must be strictly positive.');
   }
+  const jti = payload.jti ?? crypto.randomUUID();
+  if (typeof jti !== 'string' || !SAFE_JTI_RE.test(jti)) {
+    throw new Error('Session jti must match [A-Za-z0-9._:-]{8,128}.');
+  }
   const full: SignedSessionPayload = {
     uid: payload.uid,
     email: payload.email,
     tenantId: payload.tenantId,
     role: payload.role,
+    jti,
     iat: now,
     exp: now + ttl,
   };
@@ -77,10 +91,15 @@ export function createSignedSessionToken(
   return `${body}.${sig}`;
 }
 
-export function verifySignedSessionToken(
+export interface VerifiedSignedSession {
+  actor: VerifiedActor;
+  jti: string | null;
+}
+
+export function verifySignedSessionWithClaims(
   token: string | undefined | null,
-  options: { secret: string; nowSeconds?: number },
-): VerifiedActor {
+  options: { secret: string; nowSeconds?: number; requireJti?: boolean },
+): VerifiedSignedSession {
   if (!token || typeof token !== 'string') {
     throw new AuthenticationError('UNAUTHENTICATED', 'Missing session token.');
   }
@@ -115,12 +134,23 @@ export function verifySignedSessionToken(
     throw new AuthenticationError('UNAUTHENTICATED', 'Incomplete session claims.');
   }
 
-  // M-06: Strict finite numeric iat/exp checks (reject bool, string, NaN, Inf, future iat, exp <= iat)
+  // AUDIT-NEW-01: Strictly validate jti whenever present, and fail closed when required.
+  let verifiedJti: string | null = null;
+  if (p.jti !== undefined) {
+    if (typeof p.jti !== 'string' || !SAFE_JTI_RE.test(p.jti)) {
+      throw new AuthenticationError('UNAUTHENTICATED', 'Malformed session jti claim.');
+    }
+    verifiedJti = p.jti;
+  } else if (options.requireJti) {
+    throw new AuthenticationError('UNAUTHENTICATED', 'Missing required session jti claim.');
+  }
+
+  // M-06 / SEC-07: Strict finite integer iat/exp checks (reject bool, string, floats, NaN, Inf, future iat, exp <= iat)
   if (
     typeof p.iat !== 'number' ||
-    !Number.isFinite(p.iat) ||
+    !Number.isInteger(p.iat) ||
     typeof p.exp !== 'number' ||
-    !Number.isFinite(p.exp)
+    !Number.isInteger(p.exp)
   ) {
     throw new AuthenticationError('UNAUTHENTICATED', 'Invalid session timestamp claims.');
   }
@@ -136,12 +166,35 @@ export function verifySignedSessionToken(
   }
 
   return {
-    uid: p.uid,
-    email: typeof p.email === 'string' ? p.email : null,
-    tenantId: p.tenantId,
-    role: p.role,
-    authSource: 'hmac_session_cookie',
+    actor: {
+      uid: p.uid,
+      email: typeof p.email === 'string' ? p.email : null,
+      tenantId: p.tenantId,
+      role: p.role,
+      authSource: 'hmac_session_cookie',
+    },
+    jti: verifiedJti,
   };
+}
+
+export function verifySignedSessionToken(
+  token: string | undefined | null,
+  options: { secret: string; nowSeconds?: number; requireJti?: boolean },
+): VerifiedActor {
+  return verifySignedSessionWithClaims(token, options).actor;
+}
+
+export function extractSignedSessionJti(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0]) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
+      jti?: unknown;
+    };
+    return typeof parsed.jti === 'string' && SAFE_JTI_RE.test(parsed.jti) ? parsed.jti : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function verifyFirebaseIdTokenBoundary(
@@ -185,10 +238,31 @@ export function parseCookieHeader(cookieHeader: string | null, name: string): st
   return null;
 }
 
-export async function verifyRequestActor(request: Request): Promise<VerifiedActor> {
+export async function verifyRequestActor(
+  request: Request,
+  options?: {
+    revocationStore?: SessionRevocationStore;
+    membershipResolver?: Parameters<typeof SupabaseAuthProvider.prototype.verifyCredential> extends never
+      ? never
+      : import('@/lib/supabase/auth').SupabaseMembershipResolver;
+  },
+): Promise<VerifiedActor> {
   const authHeader = request.headers.get('authorization');
   if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
-    return verifyFirebaseIdTokenBoundary(authHeader.slice(7).trim());
+    const token = authHeader.slice(7).trim();
+    const supa = getSupabaseAuthConfigStatus();
+    if (supa.configured) {
+      if (!supa.serviceRoleConfigured && !options?.membershipResolver) {
+        throw new AuthenticationError(
+          'AUTH_NOT_CONFIGURED',
+          'SUPABASE_SERVICE_ROLE_KEY is required for authoritative membership verification (fail closed).',
+          503,
+        );
+      }
+      const resolver = options?.membershipResolver ?? createSupabaseMembershipResolver();
+      return new SupabaseAuthProvider({ membershipResolver: resolver }).verifyCredential(token);
+    }
+    return verifyFirebaseIdTokenBoundary(token);
   }
   const secret = getSessionSecret();
   const cookieToken = parseCookieHeader(request.headers.get('cookie'), SESSION_COOKIE_NAME);
@@ -200,7 +274,33 @@ export async function verifyRequestActor(request: Request): Promise<VerifiedActo
         503,
       );
     }
-    return verifySignedSessionToken(cookieToken, { secret });
+    // AUDIT-NEW-01: Bind revocation lookup strictly to the cryptographically verified jti
+    // and fail closed when jti is missing, malformed, or revocation store is unavailable.
+    const verified = verifySignedSessionWithClaims(cookieToken, { secret, requireJti: true });
+    const revocationStore =
+      options?.revocationStore ??
+      (getSupabaseAuthConfigStatus().serviceRoleConfigured
+        ? new SupabaseSessionRevocationStore()
+        : undefined);
+    if (revocationStore) {
+      if (!verified.jti) {
+        throw new AuthenticationError('UNAUTHENTICATED', 'Missing required session jti claim.');
+      }
+      let revoked: boolean;
+      try {
+        revoked = await revocationStore.isRevoked(verified.jti);
+      } catch {
+        throw new AuthenticationError(
+          'AUTH_NOT_CONFIGURED',
+          'Session revocation store is unreachable (fail closed).',
+          503,
+        );
+      }
+      if (revoked) {
+        throw new AuthenticationError('SESSION_EXPIRED', 'Session token has been revoked.');
+      }
+    }
+    return verified.actor;
   }
   throw new AuthenticationError('UNAUTHENTICATED', 'Authentication required.');
 }
@@ -208,20 +308,27 @@ export async function verifyRequestActor(request: Request): Promise<VerifiedActo
 export function getAuthSubsystemStatus(): {
   firebaseClientConfigured: boolean;
   firebaseAdminConfigured: boolean;
+  supabaseAuthConfigured: boolean;
+  supabaseAuthLiveReady: boolean;
   hmacSessionConfigured: boolean;
   liveAuthReady: boolean;
   liveAuthReadinessReason: string;
 } {
   const fb = getFirebaseConfigStatus();
+  const supa = getSupabaseAuthConfigStatus();
   const hmacSessionConfigured = getSessionSecret() !== null;
-  // I-02: firebase-admin SDK is not installed in package.json, so liveAuthReady stays false.
+  // liveAuthReady stays false until cloud verification is completed against the real Supabase project.
   return {
     firebaseClientConfigured: fb.clientConfigured,
     firebaseAdminConfigured: fb.adminConfigured,
+    supabaseAuthConfigured: supa.configured,
+    supabaseAuthLiveReady: supa.liveReady,
     hmacSessionConfigured,
     liveAuthReady: false,
-    liveAuthReadinessReason: fb.adminConfigured
-      ? 'firebase-admin SDK package is not installed.'
-      : 'Firebase Admin service-account credentials and firebase-admin SDK are not configured.',
+    liveAuthReadinessReason: supa.configured
+      ? supa.reason
+      : fb.adminConfigured
+        ? 'firebase-admin SDK package is not installed.'
+        : 'Supabase Auth credentials (founder-approved target) are not yet configured.',
   };
 }

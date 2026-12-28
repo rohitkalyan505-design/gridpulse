@@ -1,5 +1,7 @@
 # GridPulse Stage 5 — Integration Foundation & Operational Status
 
+> **Stage 8A Policy Reconciliation Note:** Firebase Auth, Firestore, Supabase Storage, Groq, and Gemini references below reflect the **historical Stage 5 adapter drafts**. Final database, authentication, storage, and AI provider selections are **paused and deferred** pending founder free-tier evaluation. See `docs/architecture/stage8c_provider_neutral_ports.md` and `docs/architecture/stage8d_provider_requirements.md` for the active provider-neutral contract boundaries.
+
 This document explicitly separates **what is implemented and tested locally**, **what is an adapter/interface boundary**, and **what requires external credentials, hardware, or live customer onboarding**.
 
 ## 1. Integration Matrix

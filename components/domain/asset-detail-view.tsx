@@ -10,6 +10,11 @@ import {
   SyntheticBadge,
   WorkflowStateBadge,
 } from '@/components/domain/status-badges';
+import { Alert } from '@/components/ui/alert';
+import { Breadcrumbs } from '@/components/ui/breadcrumbs';
+import { Card } from '@/components/ui/card';
+import { LoadingPanel } from '@/components/ui/skeleton';
+import { describeAssetAssessmentState } from '@/lib/product/catalog';
 
 interface AssetRow {
   assetId: string;
@@ -96,11 +101,7 @@ export function AssetDetailView({ assetId }: { assetId: string }) {
   }, [assetId]);
 
   if (state === 'loading') {
-    return (
-      <div role="status" className="rounded-xl border border-[#dde3ee] bg-white p-6 text-sm text-[#52607a]">
-        Loading asset {assetId}...
-      </div>
-    );
+    return <LoadingPanel label={`Loading asset ${assetId}...`} />;
   }
   if (state === 'unauth') {
     return <EmptyStatePanel kind="unauthenticated" title="Authentication Required" detail={message} />;
@@ -123,22 +124,38 @@ export function AssetDetailView({ assetId }: { assetId: string }) {
     );
   }
 
+  const freshness = describeAssetAssessmentState(asset.assessmentState);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Link href="/assets" className="text-xs font-medium text-[#6347f5] hover:underline">
-          ← Back to assets
-        </Link>
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-[#52607a] font-mono">State: {asset.assessmentState}</span>
+        <Breadcrumbs
+          items={[
+            { label: 'Assets', href: '/assets' },
+            { label: asset.assetId },
+          ]}
+        />
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs text-muted-foreground font-mono">
+            {freshness.label} ({asset.assessmentState})
+          </span>
           {asset.isSynthetic && <SyntheticBadge />}
         </div>
       </div>
 
+      <Alert variant={freshness.isMonitored ? 'info' : 'warning'} title={freshness.label}>
+        {freshness.explanation}{' '}
+        <span className="inline-flex flex-wrap gap-3 ml-1">
+          <Link href="/analytics" className="font-medium underline">Telemetry &amp; M1–M7 Specs</Link>
+          <Link href="/alerts" className="font-medium underline">Recommendations Queue</Link>
+          <Link href="/reports" className="font-medium underline">Report Exports</Link>
+        </span>
+      </Alert>
+
       {/* Nameplate & Operating Summary */}
-      <section className="rounded-xl border border-[#dde3ee] bg-white p-6 space-y-4">
-        <h2 className="text-base font-semibold text-[#0e1f3d]">
-          Transformer Identity & Nameplate Summary
+      <Card className="p-6 space-y-4">
+        <h2 className="text-base font-semibold text-foreground">
+          Transformer Identity &amp; Nameplate Summary
         </h2>
         <dl className="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
           <MetricItem label="Asset ID" value={asset.assetId} mono />
@@ -153,7 +170,10 @@ export function AssetDetailView({ assetId }: { assetId: string }) {
           <MetricItem label="Latest Run ID" value={asset.latestRunId ?? 'NONE'} mono />
           <MetricItem label="Last Updated (UTC)" value={asset.lastUpdatedUtc ?? '—'} mono />
         </dl>
-      </section>
+        <p className="text-[11px] text-muted-foreground">
+          Missing parameters remain explicitly labeled <code className="font-mono">UNKNOWN</code> or <code className="font-mono">UNAVAILABLE</code> — GridPulse never substitutes default nameplate ratings or computes electrical values in the browser.
+        </p>
+      </Card>
 
       {/* Evidence-Separated Engineering Panels (No Fabricated Values) */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -208,22 +228,27 @@ export function AssetDetailView({ assetId }: { assetId: string }) {
       </section>
 
       {/* Anomaly Timeline Placeholder */}
-      <section className="rounded-xl border border-[#dde3ee] bg-white p-6 space-y-3">
+      <Card className="p-6 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-semibold text-[#0e1f3d]">Anomaly Timeline & Evidence</h2>
-            <p className="text-xs text-[#52607a]">
+            <h2 className="text-base font-semibold text-foreground">Anomaly Timeline &amp; Evidence</h2>
+            <p className="text-xs text-muted-foreground">
               Tracks M1–M7 detections with detector ID, UTC interval, score unit (ratio), quality, and evidence classification.
             </p>
           </div>
-          <EvidenceBadge evidence="INFERRED" />
+          <div className="flex items-center gap-2">
+            <EvidenceBadge evidence="INFERRED" />
+            <Link href="/analytics" className="text-xs font-medium text-accent hover:underline">
+              M1–M7 Reference →
+            </Link>
+          </div>
         </div>
         <EmptyStatePanel
           kind="insufficient"
           title="No Anomaly Timeline Loaded"
-          detail="Run results and full event evidence artifacts require the deferred persistent storage and ingestion pipeline."
+          detail="Run results and full event evidence artifacts require the deferred persistent storage and ingestion pipeline. Unevaluated detectors are never negative findings."
         />
-      </section>
+      </Card>
 
       {/* Recommendations */}
       <section className="rounded-xl border border-[#dde3ee] bg-white overflow-hidden">
@@ -289,23 +314,23 @@ function MetricGroupCard({
   unavailableReason: string;
 }) {
   return (
-    <div className="rounded-xl border border-[#dde3ee] bg-white p-5 space-y-3">
+    <Card className="p-5 space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-[#0e1f3d]">{title}</h3>
+        <h3 className="text-sm font-semibold text-foreground">{title}</h3>
         <EvidenceBadge evidence={evidence} />
       </div>
-      <p className="text-xs text-[#52607a] leading-relaxed">{description}</p>
-      <dl className="grid grid-cols-2 gap-3 rounded-lg bg-[#f5f7fb] p-3 text-xs">
+      <p className="text-xs text-muted-foreground leading-relaxed">{description}</p>
+      <dl className="grid grid-cols-2 gap-3 rounded-lg bg-secondary/60 p-3 text-xs">
         {fields.map(([k, v]) => (
           <div key={k}>
-            <dt className="text-[#52607a]">{k}</dt>
-            <dd className="font-mono font-medium text-[#0e1f3d] mt-0.5">{v}</dd>
+            <dt className="text-muted-foreground">{k}</dt>
+            <dd className="font-mono font-medium text-foreground mt-0.5">{v}</dd>
           </div>
         ))}
       </dl>
-      <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+      <p className="text-[11px] text-[var(--status-warning)] bg-[var(--status-warning-bg)] border border-[var(--status-warning-border)] rounded-md px-3 py-2">
         {unavailableReason}
       </p>
-    </div>
+    </Card>
   );
 }

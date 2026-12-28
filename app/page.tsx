@@ -35,7 +35,7 @@ export default function PlatformLandingPage() {
         </div>
       )}
 
-      <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+      <section aria-label="Platform status summary" className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         <InfoCard
           label="Web Service Liveness"
           value={health?.ok ? 'Online' : error ? 'Unavailable' : 'Checking...'}
@@ -62,10 +62,10 @@ export default function PlatformLandingPage() {
         />
       </section>
 
-      <section className="rounded-xl border border-[#dde3ee] bg-white p-6 space-y-4">
+      <section aria-labelledby="protected-workspace-heading" className="rounded-xl border border-[#dde3ee] bg-white p-6 space-y-4">
         <div>
-          <h2 className="text-base font-semibold text-[#0e1f3d]">
-            Protected Workspace & Evidence Boundaries
+          <h2 id="protected-workspace-heading" className="text-base font-semibold text-[#0e1f3d]">
+            Protected Workspace &amp; Evidence Boundaries
           </h2>
           <p className="mt-1 text-sm text-[#52607a] leading-relaxed">
             Tenant operational views, transformer telemetry, recommendations, and administrative
@@ -155,7 +155,7 @@ function InfoCard({
     <div className="rounded-xl border border-[#dde3ee] bg-white p-5">
       <div className="flex items-center justify-between gap-2">
         <p className="text-xs font-medium uppercase tracking-wide text-[#52607a]">{label}</p>
-        <span className={`h-2.5 w-2.5 rounded-full ${dot}`} />
+        <span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${dot}`} />
       </div>
       <p className="mt-2 text-lg font-semibold text-[#0e1f3d]">{value}</p>
       <p className="mt-1 text-xs text-[#52607a] leading-relaxed">{detail}</p>

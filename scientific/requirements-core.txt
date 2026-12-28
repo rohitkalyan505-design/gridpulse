@@ -1,0 +1,14 @@
+# ==============================================================================
+# GridPulse — Core Pure-Stdlib Scientific Engine Marker (Stage 8B, ARCH-03)
+# ==============================================================================
+# The deterministic scientific engine (Steps 1–8, M1–M7, CSV adapter, scenarios,
+# profiler, and reporting) executes entirely on Python 3.12 standard library.
+# Zero third-party PyPI packages are required for core tests or execution.
+#
+# Optional future numerical / HTTP extras (NOT required for core runtime):
+# - scientific/requirements.txt      (numpy, pandas, scipy, scikit-learn)
+# - scientific/requirements-api.txt  (fastapi, uvicorn, pydantic)
+#
+# Pin exact hashes via `pip-compile --generate-hashes` or `uv lock` when
+# assembling a production container image for a selected deployment target.
+# ==============================================================================

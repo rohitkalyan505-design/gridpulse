@@ -23,7 +23,8 @@ export interface IntegrationDescriptor {
     | 'cmms_work_orders'
     | 'ami_amisp'
     | 'data_export'
-    | 'ai_explanation';
+    | 'ai_explanation'
+    | 'notifications';
   status: IntegrationStatusKind;
   requiresCredentials: boolean;
   liveVerified: false;
@@ -58,6 +59,9 @@ export interface CmmsWorkOrderAdapter {
 export function getIntegrationInventory(env: {
   firebaseAdminConfigured: boolean;
   supabaseStorageConfigured: boolean;
+  supabaseAuthConfigured?: boolean;
+  telegramConfigured?: boolean;
+  resendConfigured?: boolean;
   groqConfigured: boolean;
   geminiConfigured: boolean;
   scientificServiceConfigured: boolean;
@@ -65,7 +69,7 @@ export function getIntegrationInventory(env: {
   return [
     {
       id: 'scientific_python_bridge',
-      name: 'Python Scientific Engine Bridge (Steps 1–8)',
+      name: 'Python Scientific Engine Bridge (Steps 1–8, Hugging Face Docker Space Target)',
       category: 'scientific_engine',
       status: env.scientificServiceConfigured
         ? 'UNCONFIGURED_CREDENTIALS_REQUIRED'
@@ -73,18 +77,51 @@ export function getIntegrationInventory(env: {
       requiresCredentials: true,
       liveVerified: false,
       notes:
-        'ScientificServiceHandler implemented & tested locally in Python. Optional FastAPI server requires fastapi/uvicorn installation and SCIENTIFIC_SERVICE_API_KEY.',
+        'ScientificServiceHandler & LiveIngestHandler (/v1/ingest) implemented & tested locally in Python. HF Docker Space artifacts prepared under deploy/hf_space/; live deployment & 48h sleep behavior not yet cloud-verified.',
+    },
+    {
+      id: 'supabase_auth_postgres_rls',
+      name: 'Supabase Auth, PostgreSQL & RLS (Founder-Approved Core Stack)',
+      category: 'auth_and_persistence',
+      status: 'UNCONFIGURED_CREDENTIALS_REQUIRED',
+      requiresCredentials: true,
+      liveVerified: false,
+      notes: env.supabaseAuthConfigured
+        ? 'Supabase Auth env values detected; live project verification and migrations not yet executed.'
+        : 'REST auth adapter (lib/supabase/auth.ts) and idempotent SQL/RLS migrations (supabase/migrations/) prepared locally; requires real Supabase project credentials.',
     },
     {
       id: 'supabase_storage_artifacts',
-      name: 'Supabase Storage (Audit & Scientific Artifacts ONLY)',
+      name: 'Supabase Storage (Private Buckets — Raw Files & Evidence)',
       category: 'artifact_storage',
       status: 'UNCONFIGURED_CREDENTIALS_REQUIRED',
       requiresCredentials: true,
       liveVerified: false,
       notes: env.supabaseStorageConfigured
         ? 'Env values detected; live upload verification not yet executed.'
-        : 'Server adapter implemented; requires real SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_STORAGE_BUCKET.',
+        : 'Hardened private-bucket adapter with org/site path scoping, 50 MB cap, signed URLs, and SHA-256 read-back verification implemented; requires real credentials.',
+    },
+    {
+      id: 'telegram_bot_alerts',
+      name: 'Telegram Bot API Alerts (HIGH / URGENT)',
+      category: 'notifications',
+      status: 'UNCONFIGURED_CREDENTIALS_REQUIRED',
+      requiresCredentials: true,
+      liveVerified: false,
+      notes: env.telegramConfigured
+        ? 'Telegram env values detected; live send not yet verified.'
+        : 'Adapter implemented (services/alerts/telegram.ts) with chat allowlist, dedupe, and 429 handling; requires bot token and user /start opt-in.',
+    },
+    {
+      id: 'resend_email_notifications',
+      name: 'Resend Email Alerts & Owner Summaries',
+      category: 'notifications',
+      status: 'UNCONFIGURED_CREDENTIALS_REQUIRED',
+      requiresCredentials: true,
+      liveVerified: false,
+      notes: env.resendConfigured
+        ? 'Resend env values detected; live send not yet verified.'
+        : 'Adapter implemented (services/alerts/resend.ts) with HTML escaping, dedupe, and 429 handling; Free cap 100/day, 3,000/month.',
     },
     {
       id: 'firebase_auth_firestore',

@@ -20,7 +20,7 @@ import {
   type OperationalRepository,
   type RecommendationRecord,
   type WorkflowTransitionAuditRecord,
-} from '@/lib/firebase/repository';
+} from '@/lib/domain/records';
 import {
   requirePermission,
   requireTenantAccess,

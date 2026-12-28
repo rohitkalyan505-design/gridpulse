@@ -1,15 +1,29 @@
 'use client';
 
+import Link from 'next/link';
 import { useState } from 'react';
-import { EmptyStatePanel } from '@/components/domain/status-badges';
+import { EmptyStatePanel, EvidenceBadge, PriorityBadge, QualityBadge, SyntheticBadge } from '@/components/domain/status-badges';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { DataTable, type DataTableColumn } from '@/components/ui/data-table';
+import { summarizeReportTraceability } from '@/lib/product/catalog';
 import {
   buildAnomaliesCsvExport,
   buildReportHtmlExport,
   buildReportJsonExport,
   SYNTHETIC_PREVIEW_REPORT,
+  type ClientReportFinding,
+  type ClientReportRecommendation,
 } from '@/lib/reports/export';
 
-const EXPORT_CONTRACTS = [
+interface ExportContractRow {
+  name: string;
+  schema: string;
+  contents: string;
+}
+
+const EXPORT_CONTRACTS: ExportContractRow[] = [
   {
     name: 'Deterministic Engineering Report (JSON)',
     schema: 'gridpulse.report.v1',
@@ -32,6 +46,30 @@ const EXPORT_CONTRACTS = [
   },
 ];
 
+const CONTRACT_COLUMNS: DataTableColumn<ExportContractRow>[] = [
+  { key: 'name', header: 'Format', render: (r) => <span className="font-medium text-foreground whitespace-nowrap">{r.name}</span> },
+  { key: 'schema', header: 'Schema', render: (r) => <span className="font-mono text-xs text-muted-foreground">{r.schema}</span> },
+  { key: 'contents', header: 'Contents', render: (r) => <span className="text-xs text-muted-foreground">{r.contents}</span> },
+];
+
+const FINDING_COLUMNS: DataTableColumn<ClientReportFinding>[] = [
+  { key: 'id', header: 'Event ID', sortValue: (r) => r.id, render: (r) => <span className="font-mono text-xs">{r.id}</span> },
+  { key: 'detectorId', header: 'Detector', sortValue: (r) => r.detectorId, render: (r) => <span className="font-mono text-xs">{r.detectorId}</span> },
+  { key: 'severity', header: 'Severity', sortValue: (r) => r.severity, render: (r) => <span className="text-xs font-medium">{r.severity}</span> },
+  { key: 'quality', header: 'Quality', sortValue: (r) => r.quality, render: (r) => <QualityBadge quality={r.quality} /> },
+  { key: 'evidence', header: 'Evidence', sortValue: (r) => r.evidence, render: (r) => <EvidenceBadge evidence={r.evidence} /> },
+  { key: 'message', header: 'Observation', render: (r) => <span className="text-xs text-muted-foreground">{r.message}</span> },
+];
+
+const RECOMMENDATION_COLUMNS: DataTableColumn<ClientReportRecommendation>[] = [
+  { key: 'id', header: 'Rec ID', sortValue: (r) => r.id, render: (r) => <span className="font-mono text-xs">{r.id}</span> },
+  { key: 'actionType', header: 'Action Class', sortValue: (r) => r.actionType, render: (r) => <span className="font-mono text-xs">{r.actionType}</span> },
+  { key: 'priority', header: 'Priority', sortValue: (r) => r.priority, render: (r) => <PriorityBadge priority={r.priority} /> },
+  { key: 'quality', header: 'Quality', sortValue: (r) => r.quality, render: (r) => <QualityBadge quality={r.quality} /> },
+  { key: 'evidence', header: 'Evidence', sortValue: (r) => r.evidence, render: (r) => <EvidenceBadge evidence={r.evidence} /> },
+  { key: 'title', header: 'Title', render: (r) => <span className="text-xs text-foreground">{r.title}</span> },
+];
+
 function triggerBrowserDownload(content: string, filename: string, mimeType: string): void {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -47,6 +85,7 @@ function triggerBrowserDownload(content: string, filename: string, mimeType: str
 
 export function ReportsView() {
   const report = SYNTHETIC_PREVIEW_REPORT;
+  const trace = summarizeReportTraceability(report);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
@@ -71,136 +110,157 @@ export function ReportsView() {
 
   return (
     <div className="space-y-6">
-      <div
-        role="alert"
-        className="rounded-xl border border-amber-300 bg-amber-50 px-5 py-4 text-sm text-amber-950"
-      >
-        <p className="font-semibold">SYNTHETIC PREVIEW — NOT FIELD DATA · IN-MEMORY ONLY</p>
-        <p className="mt-1 text-xs">
-          Persistent audit storage is not configured. The preview below uses a deterministic synthetic
-          fixture (<code className="font-mono">{report.assetId}</code>) to demonstrate real client-side
-          JSON, CSV, and HTML exports. No files are stored on a server and PDF export is not implemented.
-        </p>
-      </div>
+      <Alert variant="warning" title="SYNTHETIC PREVIEW — NOT FIELD DATA · IN-MEMORY ONLY">
+        Persistent audit storage is not configured. The preview below uses a deterministic synthetic
+        fixture (<code className="font-mono">{report.assetId}</code>) to demonstrate real client-side
+        JSON, CSV, and HTML exports. No files are stored on a server and PDF export is not implemented.
+      </Alert>
 
-      <section
-        aria-labelledby="report-preview-heading"
-        className="rounded-xl border border-[#dde3ee] bg-white p-5 space-y-4"
-      >
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <Card role="region" aria-labelledby="report-preview-heading">
+        <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h2 id="report-preview-heading" className="text-base font-semibold text-[#0e1f3d]">
-              {report.reportType}
-            </h2>
-            <p className="text-xs text-[#52607a] mt-0.5 font-mono">
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle id="report-preview-heading">{report.reportType}</CardTitle>
+              <SyntheticBadge />
+            </div>
+            <CardDescription className="font-mono">
               {report.reportId} · Run {report.runId} · Asset {report.assetId} · {report.generationTimestampUtc}
-            </p>
+            </CardDescription>
           </div>
           <div className="flex flex-wrap gap-2" role="group" aria-label="Export report formats">
-            <button
-              type="button"
-              onClick={() => handleExport('json')}
-              className="rounded-lg border border-[#0e1f3d] bg-[#0e1f3d] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1a3159] focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#0e1f3d]"
-            >
+            <Button type="button" size="sm" onClick={() => handleExport('json')}>
               Export JSON
-            </button>
-            <button
-              type="button"
-              onClick={() => handleExport('csv')}
-              className="rounded-lg border border-[#cbd5e1] bg-white px-3 py-1.5 text-xs font-medium text-[#0e1f3d] hover:bg-[#f5f7fb] focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#0e1f3d]"
-            >
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => handleExport('csv')}>
               Export CSV
-            </button>
-            <button
-              type="button"
-              onClick={() => handleExport('html')}
-              className="rounded-lg border border-[#cbd5e1] bg-white px-3 py-1.5 text-xs font-medium text-[#0e1f3d] hover:bg-[#f5f7fb] focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#0e1f3d]"
-            >
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => handleExport('html')}>
               Export HTML
-            </button>
+            </Button>
           </div>
-        </div>
+        </CardHeader>
 
-        {exportStatus ? (
-          <p role="status" className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-3 py-2">
-            {exportStatus}
-          </p>
-        ) : null}
-        {exportError ? (
-          <p role="alert" className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-md px-3 py-2">
-            {exportError}
-          </p>
-        ) : null}
+        <CardContent className="space-y-4">
+          {exportStatus ? <Alert variant="success">{exportStatus}</Alert> : null}
+          {exportError ? <Alert variant="error">{exportError}</Alert> : null}
 
-        <div className="grid gap-3 sm:grid-cols-3 text-xs">
-          <div className="rounded-lg border border-[#eef1f7] bg-[#f9fbfe] p-3">
-            <p className="font-semibold text-[#0e1f3d]">Human Review</p>
-            <p className="mt-1 text-[#52607a]">
-              {report.requiresHumanReview ? 'Mandatory engineering review required' : 'Not required'}
+          <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+            <div className="rounded-lg border border-border bg-secondary/40 p-3">
+              <dt className="font-semibold text-foreground">Storage &amp; Schema</dt>
+              <dd className="mt-1 font-mono text-muted-foreground break-all">
+                {report.schemaVersion} · {report.storageStatus}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-border bg-secondary/40 p-3">
+              <dt className="font-semibold text-foreground">Telemetry Digest</dt>
+              <dd className="mt-1 font-mono text-muted-foreground break-all">
+                {trace.hasTelemetryDigest ? report.telemetryDigest : 'Unavailable (static preview)'}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-border bg-secondary/40 p-3">
+              <dt className="font-semibold text-foreground">Config Digest</dt>
+              <dd className="mt-1 font-mono text-muted-foreground break-all">
+                {trace.hasConfigDigest ? report.configDigest : 'Unavailable (static preview)'}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-border bg-secondary/40 p-3">
+              <dt className="font-semibold text-foreground">Unsupported Exports</dt>
+              <dd className="mt-1 font-mono text-muted-foreground">
+                {report.unsupportedExports.length > 0 ? report.unsupportedExports.join(', ') : 'None'}
+              </dd>
+            </div>
+          </dl>
+
+          <div className="grid gap-3 sm:grid-cols-3 text-xs">
+            <div className="rounded-lg border border-border bg-secondary/40 p-3">
+              <p className="font-semibold text-foreground">Human Review</p>
+              <p className="mt-1 text-muted-foreground">
+                {report.requiresHumanReview ? 'Mandatory engineering review required' : 'Not required'}
+              </p>
+            </div>
+            <div className="rounded-lg border border-border bg-secondary/40 p-3">
+              <p className="font-semibold text-foreground">Evidence Labels</p>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {Object.entries(report.evidenceCounts).map(([k, v]) => (
+                  <span key={k} className="inline-flex items-center gap-1">
+                    <EvidenceBadge evidence={k} />
+                    <span className="font-mono text-muted-foreground">{v}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="rounded-lg border border-border bg-secondary/40 p-3">
+              <p className="font-semibold text-foreground">Quality Labels</p>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {Object.entries(report.qualityCounts).map(([k, v]) => (
+                  <span key={k} className="inline-flex items-center gap-1">
+                    <QualityBadge quality={k} />
+                    <span className="font-mono text-muted-foreground">{v}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="text-xs text-muted-foreground space-y-2">
+            <p className="font-semibold text-foreground">
+              Findings Summary: Critical issues {report.criticalIssues.length} · Anomaly findings {report.anomalies.length} · Recommendations {report.recommendations.length}
             </p>
+            <p className="font-semibold text-foreground pt-1">Missing-Data Disclosures</p>
+            <ul className="list-disc pl-5 space-y-0.5">
+              {report.missingDataDisclosures.map((d) => (
+                <li key={d}>{d}</li>
+              ))}
+            </ul>
+            <p className="font-semibold text-foreground pt-1">Known Limitations</p>
+            <ul className="list-disc pl-5 space-y-0.5">
+              {report.knownLimitations.map((l) => (
+                <li key={l}>{l}</li>
+              ))}
+            </ul>
           </div>
-          <div className="rounded-lg border border-[#eef1f7] bg-[#f9fbfe] p-3">
-            <p className="font-semibold text-[#0e1f3d]">Evidence Labels</p>
-            <p className="mt-1 text-[#52607a]">
-              {Object.entries(report.evidenceCounts).map(([k, v]) => `${k}: ${v}`).join(' · ')}
-            </p>
-          </div>
-          <div className="rounded-lg border border-[#eef1f7] bg-[#f9fbfe] p-3">
-            <p className="font-semibold text-[#0e1f3d]">Quality Labels</p>
-            <p className="mt-1 text-[#52607a]">
-              {Object.entries(report.qualityCounts).map(([k, v]) => `${k}: ${v}`).join(' · ')}
-            </p>
-          </div>
-        </div>
+        </CardContent>
 
-        <div className="text-xs text-[#52607a] space-y-1">
-          <p className="font-semibold text-[#0e1f3d]">Findings &amp; Recommendations</p>
-          <p>
-            Critical issues: {report.criticalIssues.length} · Anomaly findings: {report.anomalies.length} ·
-            Recommendations: {report.recommendations.length}
+        <DataTable
+          caption="Synthetic preview anomaly findings"
+          rows={report.anomalies}
+          columns={FINDING_COLUMNS}
+          getRowKey={(r) => r.id}
+          emptyMessage="No anomaly findings in this preview."
+        />
+        <div className="border-t border-border pt-2">
+          <p className="px-5 py-2 text-xs font-semibold text-foreground">
+            Traceable Recommendations (Synthetic Preview)
           </p>
-          <p className="font-semibold text-[#0e1f3d] pt-2">Missing-Data Disclosures</p>
-          <ul className="list-disc pl-5 space-y-0.5">
-            {report.missingDataDisclosures.map((d) => (
-              <li key={d}>{d}</li>
-            ))}
-          </ul>
-          <p className="font-semibold text-[#0e1f3d] pt-2">Known Limitations</p>
-          <ul className="list-disc pl-5 space-y-0.5">
-            {report.knownLimitations.map((l) => (
-              <li key={l}>{l}</li>
-            ))}
-          </ul>
+          <DataTable
+            caption="Synthetic preview operational recommendations"
+            rows={report.recommendations}
+            columns={RECOMMENDATION_COLUMNS}
+            getRowKey={(r) => r.id}
+            emptyMessage="No recommendations in this preview."
+          />
         </div>
-      </section>
+        <div className="flex flex-wrap gap-3 border-t border-border px-5 py-3 text-xs text-muted-foreground">
+          <Link href="/assets" className="font-medium text-accent hover:underline">Asset Registry →</Link>
+          <Link href="/analytics" className="font-medium text-accent hover:underline">CSV &amp; M1–M7 Specs →</Link>
+          <Link href="/alerts" className="font-medium text-accent hover:underline">Decision Queue →</Link>
+        </div>
+      </Card>
 
-      <section className="rounded-xl border border-[#dde3ee] bg-white overflow-x-auto">
-        <div className="px-5 py-4 border-b border-[#dde3ee]">
-          <h2 className="text-base font-semibold text-[#0e1f3d]">Supported Export Contracts</h2>
-          <p className="text-xs text-[#52607a] mt-0.5">
+      <Card>
+        <CardHeader>
+          <CardTitle>Supported Export Contracts</CardTitle>
+          <CardDescription>
             Provider-independent deterministic formats. PDF export is explicitly unavailable.
-          </p>
-        </div>
-        <table className="w-full text-left text-sm">
-          <caption className="sr-only">GridPulse scientific export contracts and schema formats</caption>
-          <thead className="bg-[#f5f7fb] text-xs uppercase tracking-wide text-[#52607a] border-b border-[#dde3ee]">
-            <tr>
-              <th scope="col" className="px-5 py-3 font-medium">Format</th>
-              <th scope="col" className="px-5 py-3 font-medium">Schema</th>
-              <th scope="col" className="px-5 py-3 font-medium">Contents</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[#eef1f7]">
-            {EXPORT_CONTRACTS.map((c) => (
-              <tr key={c.name} className="hover:bg-[#f9fbfe]">
-                <td className="px-5 py-3 font-medium text-[#0e1f3d] whitespace-nowrap">{c.name}</td>
-                <td className="px-5 py-3 font-mono text-xs text-[#52607a]">{c.schema}</td>
-                <td className="px-5 py-3 text-xs text-[#52607a] max-w-md">{c.contents}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
+          </CardDescription>
+        </CardHeader>
+        <DataTable
+          caption="GridPulse scientific export contracts and schema formats"
+          rows={EXPORT_CONTRACTS}
+          columns={CONTRACT_COLUMNS}
+          getRowKey={(r) => r.name}
+        />
+      </Card>
 
       <EmptyStatePanel
         kind="no_data"

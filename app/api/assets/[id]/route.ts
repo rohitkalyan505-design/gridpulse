@@ -7,6 +7,7 @@ import {
 } from '@/lib/api/rate-limit';
 import { verifyRequestActor } from '@/lib/auth/session';
 import { getOperationalRepository } from '@/lib/firebase/runtime-store';
+import { emitStructuredLog, extractOrCreateRequestId } from '@/lib/observability/logger';
 import { requirePermission, requireTenantAccess } from '@/lib/permissions/roles';
 import { validateAssetId } from '@/lib/validation/schemas';
 
@@ -17,17 +18,18 @@ export async function GET(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ) {
+  const requestId = extractOrCreateRequestId(request);
   try {
     // M-02: Lightweight pre-auth throttling runs BEFORE authentication parsing.
     const preRate = preAuthLimiter.check(`pre-asset-detail:${extractClientKey(request)}`);
     if (!preRate.allowed) {
-      return rateLimitedResponse(preRate, 'Too many asset detail requests.');
+      return rateLimitedResponse(preRate, 'Too many asset detail requests.', { requestId, route: '/api/assets/[id]' });
     }
 
     const actor = await verifyRequestActor(request);
     const rate = assetDetailLimiter.check(`asset-detail:${actor.tenantId}:${actor.uid}`);
     if (!rate.allowed) {
-      return rateLimitedResponse(rate, 'Too many asset detail requests for this account.');
+      return rateLimitedResponse(rate, 'Too many asset detail requests for this account.', { requestId, route: '/api/assets/[id]' });
     }
 
     requirePermission(actor, 'asset:read');
@@ -53,10 +55,19 @@ export async function GET(
         persistence: { backend: repo.backendName, persistent: repo.isPersistent },
         asset,
       },
-      { headers: { 'Cache-Control': 'no-store' } },
+      { headers: { 'x-request-id': requestId, 'Cache-Control': 'no-store' } },
     );
   } catch (err) {
     const safe = toSafeErrorPayload(err);
-    return NextResponse.json(safe.body, { status: safe.status });
+    emitStructuredLog(safe.status >= 500 ? 'error' : 'warn', 'assets.detail.failed', {
+      requestId,
+      route: '/api/assets/[id]',
+      status: safe.status,
+      errorCode: safe.body.error_code,
+    });
+    return NextResponse.json(safe.body, {
+      status: safe.status,
+      headers: { 'x-request-id': requestId, 'Cache-Control': 'no-store' },
+    });
   }
 }

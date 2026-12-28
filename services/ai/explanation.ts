@@ -22,7 +22,9 @@
  *   over accepting ambiguous or unverified LLM prose.
  */
 
-import type { RecommendationRecord } from '@/lib/firebase/repository';
+import type { RecommendationRecord } from '@/lib/domain/records';
+
+export const DEFAULT_AI_TIMEOUT_MS = 15_000;
 
 const PROHIBITED_PHRASES = [
   'confirmed fault',
@@ -376,6 +378,7 @@ export async function generateGroundedExplanation(
             { role: 'user', content: userPayload },
           ],
         }),
+        signal: AbortSignal.timeout(DEFAULT_AI_TIMEOUT_MS),
       });
       if (res.ok) {
         const json = (await res.json()) as {
@@ -416,6 +419,7 @@ export async function generateGroundedExplanation(
             contents: [{ role: 'user', parts: [{ text: userPayload }] }],
             generationConfig: { temperature: 0 },
           }),
+          signal: AbortSignal.timeout(DEFAULT_AI_TIMEOUT_MS),
         },
       );
       if (res.ok) {

@@ -60,8 +60,8 @@ const SAFE_SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 function isConfiguredEnv(val: string | undefined): val is string {
   if (!val || !val.trim()) return false;
-  const low = val.toLowerCase();
-  return !low.includes('placeholder') && !low.includes('your-project');
+  const low = val.trim().toLowerCase();
+  return !low.includes('placeholder') && !low.includes('your-project') && !low.includes('your_supabase');
 }
 
 export function getSupabaseStorageStatus(): SupabaseStorageStatus {
@@ -78,7 +78,7 @@ export function getSupabaseStorageStatus(): SupabaseStorageStatus {
   };
 }
 
-function isSupabaseDuplicateResponse(status: number, bodyText: string): boolean {
+export function isSupabaseDuplicateResponse(status: number, bodyText: string): boolean {
   if (status === 409) return true;
   if (status !== 400 || !bodyText.trim()) return false;
   let parsed: unknown;
@@ -99,10 +99,95 @@ function isSupabaseDuplicateResponse(status: number, bodyText: string): boolean 
   return false;
 }
 
+export const DEFAULT_STORAGE_TIMEOUT_MS = 15_000;
+/** Matches verified Supabase Free plan single-file upload limit (50 MB). */
+export const DEFAULT_PRIVATE_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const ALLOWED_PRIVATE_CONTENT_TYPES = new Set<string>([
+  'application/json',
+  'text/csv',
+  'application/pdf',
+  'text/plain',
+  'application/octet-stream',
+]);
+
+export function validateStorageObjectPath(objectPath: string): string {
+  if (!objectPath || !objectPath.trim()) {
+    throw new Error('Storage object path must be non-empty.');
+  }
+  const normalized = objectPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (normalized.includes('..') || normalized.includes('//') || /\s/.test(normalized)) {
+    throw new Error('Invalid storage object path: traversal or whitespace rejected.');
+  }
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (!seg || !SAFE_SEGMENT.test(seg)) {
+      throw new Error(`Invalid storage path segment '${seg}'.`);
+    }
+  }
+  return normalized;
+}
+
+export async function createSignedDownloadUrl(params: {
+  objectPath: string;
+  expiresInSeconds?: number;
+  supabaseUrl?: string;
+  serviceRoleKey?: string;
+  bucket?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{ signedUrl: string; expiresInSeconds: number }> {
+  const url = params.supabaseUrl ?? process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = params.serviceRoleKey ?? process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const bucket = params.bucket ?? process.env.SUPABASE_STORAGE_BUCKET;
+  if (!isConfiguredEnv(url) || !isConfiguredEnv(key) || !isConfiguredEnv(bucket)) {
+    throw new StorageNotConfiguredError(
+      'Supabase Storage server credentials are not configured; signed URL cannot be issued.',
+    );
+  }
+  const safePath = validateStorageObjectPath(params.objectPath);
+  const expiresIn = params.expiresInSeconds ?? 300;
+  if (!Number.isInteger(expiresIn) || expiresIn < 60 || expiresIn > 3600) {
+    throw new Error('expiresInSeconds must be an integer between 60 and 3600.');
+  }
+
+  const base = url.replace(/\/+$/, '');
+  const endpoint = `${base}/storage/v1/object/sign/${encodeURIComponent(bucket)}/${safePath}`;
+  const doFetch = params.fetchImpl ?? fetch;
+  const res = await doFetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      apikey: key,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ expiresIn }),
+    signal: AbortSignal.timeout(params.timeoutMs ?? DEFAULT_STORAGE_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new StorageIntegrityError(
+      `Supabase Storage signed URL generation failed with HTTP ${res.status}.`,
+    );
+  }
+  const body = (await res.json()) as { signedURL?: unknown; signedUrl?: unknown };
+  const rawSigned = typeof body.signedURL === 'string'
+    ? body.signedURL
+    : typeof body.signedUrl === 'string'
+      ? body.signedUrl
+      : null;
+  if (!rawSigned) {
+    throw new StorageIntegrityError('Supabase Storage signed URL response missing signedURL.');
+  }
+  const signedUrl = rawSigned.startsWith('http://') || rawSigned.startsWith('https://')
+    ? rawSigned
+    : `${base}/storage/v1${rawSigned.startsWith('/') ? '' : '/'}${rawSigned}`;
+  return { signedUrl, expiresInSeconds: expiresIn };
+}
+
 export async function uploadAuditArtifactToSupabase(params: {
   tenantId: string;
   runId: string;
   payloadBytes: Uint8Array;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<StoredArtifactReceipt> {
   const url = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -123,6 +208,7 @@ export async function uploadAuditArtifactToSupabase(params: {
   const objectPath = `audit/${params.tenantId}/${params.runId}.json`;
   const endpoint = `${url.replace(/\/+$/, '')}/storage/v1/object/${encodeURIComponent(bucket)}/${objectPath}`;
   const doFetch = params.fetchImpl ?? fetch;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_STORAGE_TIMEOUT_MS;
   const bodyBuffer = Buffer.from(params.payloadBytes);
 
   // 1. Create-only upload (x-upsert: false) — never overwrite prior immutable artifacts
@@ -135,6 +221,7 @@ export async function uploadAuditArtifactToSupabase(params: {
       'x-upsert': 'false',
     },
     body: bodyBuffer,
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (uploadRes.status === 409) {
     throw new StorageConflictError(
@@ -160,6 +247,7 @@ export async function uploadAuditArtifactToSupabase(params: {
       Authorization: `Bearer ${key}`,
       apikey: key,
     },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!readRes.ok) {
     throw new StorageIntegrityError(

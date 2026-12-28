@@ -26,9 +26,12 @@ export function getScientificBridgeStatus(): ScientificBridgeStatus {
   };
 }
 
+export const DEFAULT_BRIDGE_TIMEOUT_MS = 15_000;
+
 export async function invokeScientificPipelineBridge(params: {
   payload: Record<string, unknown>;
   idempotencyKey: string;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): Promise<
   | { ok: true; status: number; data: unknown }
@@ -46,6 +49,7 @@ export async function invokeScientificPipelineBridge(params: {
     };
   }
   const doFetch = params.fetchImpl ?? fetch;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_BRIDGE_TIMEOUT_MS;
   try {
     const res = await doFetch(`${status.endpoint}/v1/pipeline/run`, {
       method: 'POST',
@@ -55,6 +59,7 @@ export async function invokeScientificPipelineBridge(params: {
         'Idempotency-Key': params.idempotencyKey,
       },
       body: JSON.stringify(params.payload),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const parsed = (await res.json()) as Record<string, unknown>;
     if (!res.ok || parsed.ok === false) {

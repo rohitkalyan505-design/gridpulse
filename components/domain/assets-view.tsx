@@ -3,6 +3,12 @@
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { EmptyStatePanel, SyntheticBadge } from '@/components/domain/status-badges';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { DataTable, type DataTableColumn } from '@/components/ui/data-table';
+import { LoadingPanel } from '@/components/ui/skeleton';
+import { describeAssetAssessmentState } from '@/lib/product/catalog';
 
 interface AssetRow {
   tenantId: string;
@@ -27,11 +33,71 @@ interface PaginationInfo {
   nextCursor: string | null;
 }
 
+const ASSET_COLUMNS: DataTableColumn<AssetRow>[] = [
+  {
+    key: 'assetId',
+    header: 'Asset ID',
+    sortValue: (a) => a.assetId,
+    render: (a) => (
+      <span className="font-mono text-xs text-foreground">
+        <Link
+          href={`/assets/${encodeURIComponent(a.assetId)}`}
+          className="font-semibold text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
+        >
+          {a.assetId}
+        </Link>{' '}
+        {a.isSynthetic ? <SyntheticBadge /> : null}
+      </span>
+    ),
+  },
+  {
+    key: 'displayName',
+    header: 'Name',
+    sortValue: (a) => a.displayName,
+    render: (a) => <span className="font-medium">{a.displayName}</span>,
+  },
+  {
+    key: 'assetClass',
+    header: 'Class',
+    sortValue: (a) => a.assetClass,
+    render: (a) => <span className="text-xs text-muted-foreground">{a.assetClass}</span>,
+  },
+  {
+    key: 'ratedPowerKva',
+    header: 'Rating (kVA)',
+    sortType: 'number',
+    sortValue: (a) => a.ratedPowerKva,
+    render: (a) => <span className="text-xs text-muted-foreground font-mono">{a.ratedPowerKva ?? 'UNKNOWN'}</span>,
+  },
+  {
+    key: 'assessmentState',
+    header: 'Assessment State',
+    sortValue: (a) => a.assessmentState,
+    render: (a) => {
+      const desc = describeAssetAssessmentState(a.assessmentState);
+      return (
+        <div>
+          <span className="block text-xs font-medium text-foreground">{desc.label}</span>
+          <span className="block font-mono text-[11px] text-muted-foreground">{a.assessmentState}</span>
+        </div>
+      );
+    },
+  },
+  {
+    key: 'lastUpdatedUtc',
+    header: 'Last Update (UTC)',
+    sortType: 'date',
+    sortValue: (a) => a.lastUpdatedUtc,
+    render: (a) => <span className="font-mono text-xs text-muted-foreground">{a.lastUpdatedUtc ?? '—'}</span>,
+  },
+];
+
 export function AssetsView() {
   const [state, setState] = useState<'loading' | 'unauth' | 'ready' | 'error'>('loading');
   const [message, setMessage] = useState('');
   const [assets, setAssets] = useState<AssetRow[]>([]);
   const [pagination, setPagination] = useState<PaginationInfo | null>(null);
+  const [persistence, setPersistence] = useState<{ backend: string; persistent: boolean } | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
 
   useEffect(() => {
@@ -52,9 +118,14 @@ export function AssetsView() {
           setState('error');
           return;
         }
-        const json = (await res.json()) as { assets: AssetRow[]; pagination?: PaginationInfo };
+        const json = (await res.json()) as {
+          assets: AssetRow[];
+          pagination?: PaginationInfo;
+          persistence?: { backend: string; persistent: boolean };
+        };
         setAssets(json.assets);
         setPagination(json.pagination ?? null);
+        setPersistence(json.persistence ?? null);
         setState('ready');
       })
       .catch(() => {
@@ -68,11 +139,7 @@ export function AssetsView() {
   }, [cursor]);
 
   if (state === 'loading') {
-    return (
-      <div role="status" className="rounded-xl border border-[#dde3ee] bg-white p-6 text-sm text-[#52607a]">
-        Loading assets...
-      </div>
-    );
+    return <LoadingPanel label="Loading authorized asset registry..." />;
   }
   if (state === 'unauth') {
     return <EmptyStatePanel kind="unauthenticated" title="Authentication Required" detail={message} />;
@@ -82,80 +149,62 @@ export function AssetsView() {
   }
   if (assets.length === 0) {
     return (
-      <EmptyStatePanel
-        kind="no_data"
-        title="No Assets Registered"
-        detail="Persistent database provider selection is deferred. Onboard tenant transformer specifications once persistence is enabled to populate this registry."
-      />
+      <div className="space-y-4">
+        <EmptyStatePanel
+          kind="no_data"
+          title="No Assets Registered"
+          detail="Persistent database provider selection is deferred. No tenant transformer records are stored in this environment."
+        />
+        <div className="flex flex-wrap gap-2 justify-center text-xs">
+          <Link href="/analytics" className="font-medium text-accent hover:underline">
+            Review CSV Intake &amp; M1–M7 Specs →
+          </Link>
+          <span aria-hidden="true" className="text-muted-foreground">·</span>
+          <Link href="/reports" className="font-medium text-accent hover:underline">
+            Open Synthetic Report Preview →
+          </Link>
+        </div>
+      </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      <div className="rounded-xl border border-[#dde3ee] bg-white overflow-x-auto">
-        <table className="w-full text-left text-sm">
-          <caption className="sr-only">Authorized distribution transformer asset registry</caption>
-          <thead className="bg-[#f5f7fb] text-xs uppercase tracking-wide text-[#52607a] border-b border-[#dde3ee]">
-            <tr>
-              <th scope="col" className="px-5 py-3 font-medium">Asset ID</th>
-              <th scope="col" className="px-5 py-3 font-medium">Name</th>
-              <th scope="col" className="px-5 py-3 font-medium">Class</th>
-              <th scope="col" className="px-5 py-3 font-medium">Rating (kVA)</th>
-              <th scope="col" className="px-5 py-3 font-medium">Assessment State</th>
-              <th scope="col" className="px-5 py-3 font-medium">Last Update (UTC)</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[#eef1f7]">
-            {assets.map((a) => (
-              <tr key={a.assetId} className="hover:bg-[#f9fbfe]">
-                <td className="px-5 py-3 font-mono text-xs text-[#0e1f3d]">
-                  <Link
-                    href={`/assets/${encodeURIComponent(a.assetId)}`}
-                    className="font-semibold text-[#6347f5] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6347f5] rounded"
-                  >
-                    {a.assetId}
-                  </Link>{' '}
-                  {a.isSynthetic && <SyntheticBadge />}
-                </td>
-                <td className="px-5 py-3 font-medium">{a.displayName}</td>
-                <td className="px-5 py-3 text-xs text-[#52607a]">{a.assetClass}</td>
-                <td className="px-5 py-3 text-xs text-[#52607a]">{a.ratedPowerKva ?? 'UNKNOWN'}</td>
-                <td className="px-5 py-3 text-xs font-medium text-[#0e1f3d]">{a.assessmentState}</td>
-                <td className="px-5 py-3 font-mono text-xs text-[#52607a]">
-                  {a.lastUpdatedUtc ?? '—'}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {pagination && (
-        <div className="flex items-center justify-between text-xs text-[#52607a]">
+      {persistence && !persistence.persistent ? (
+        <Alert variant="warning" title="Non-Persistent In-Memory Registry">
+          Backend <code className="font-mono">{persistence.backend}</code> is ephemeral. Unmonitored or <code className="font-mono">NO_DATA</code> assets must never be interpreted as healthy.
+        </Alert>
+      ) : null}
+      <Card>
+        <DataTable
+          caption="Authorized distribution transformer asset registry"
+          rows={assets}
+          columns={ASSET_COLUMNS}
+          getRowKey={(a) => a.assetId}
+          searchPlaceholder="Filter loaded assets..."
+          extractSearchText={(a) => `${a.assetId} ${a.displayName} ${a.assetClass} ${a.assessmentState}`}
+          pageSize={50}
+        />
+      </Card>
+      {pagination ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           <span>
-            Showing {pagination.returned} of {pagination.total} assets (limit {pagination.limit})
+            Server page: {pagination.returned} of {pagination.total} assets (limit {pagination.limit})
           </span>
           <div className="flex gap-2">
-            {cursor && (
-              <button
-                type="button"
-                onClick={() => setCursor(null)}
-                className="rounded-md border border-[#dde3ee] bg-white px-3 py-1.5 font-medium text-[#0e1f3d] hover:bg-[#eef1f7]"
-              >
+            {cursor ? (
+              <Button type="button" variant="outline" size="sm" onClick={() => setCursor(null)}>
                 First Page
-              </button>
-            )}
-            {pagination.hasMore && pagination.nextCursor && (
-              <button
-                type="button"
-                onClick={() => setCursor(pagination.nextCursor)}
-                className="rounded-md border border-[#dde3ee] bg-white px-3 py-1.5 font-medium text-[#0e1f3d] hover:bg-[#eef1f7]"
-              >
+              </Button>
+            ) : null}
+            {pagination.hasMore && pagination.nextCursor ? (
+              <Button type="button" variant="outline" size="sm" onClick={() => setCursor(pagination.nextCursor)}>
                 Next Page
-              </button>
-            )}
+              </Button>
+            ) : null}
           </div>
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

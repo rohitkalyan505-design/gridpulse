@@ -16,6 +16,46 @@ export const USER_ROLES = [
 
 export type UserRole = (typeof USER_ROLES)[number];
 
+/**
+ * Stage 9 site-scoped role vocabulary reconciled with existing RBAC roles.
+ * Never silently replaces UserRole; both layers remain explicitly mapped.
+ */
+export const SITE_ROLES = ['platform_admin', 'site_admin', 'viewer'] as const;
+export type SiteRole = (typeof SITE_ROLES)[number];
+
+export function isSiteRole(value: unknown): value is SiteRole {
+  return typeof value === 'string' && (SITE_ROLES as readonly string[]).includes(value);
+}
+
+/**
+ * Maps internal RBAC UserRole to Stage 9 SQL/RLS site role label.
+ */
+export function toSiteRole(role: UserRole): SiteRole {
+  if (role === 'PLATFORM_ADMIN') return 'platform_admin';
+  if (role === 'TENANT_ADMIN' || role === 'ENGINEER') return 'site_admin';
+  return 'viewer';
+}
+
+/**
+ * Conservative mapping from external/Supabase app_metadata role claim to UserRole.
+ * Ambiguous `site_admin` defaults to ENGINEER (least privilege) unless the
+ * server-managed tenant role explicitly equals TENANT_ADMIN.
+ */
+export function fromSiteRole(
+  siteRole: unknown,
+  explicitTenantRole?: unknown,
+): UserRole | null {
+  if (isUserRole(explicitTenantRole)) {
+    return explicitTenantRole;
+  }
+  if (!isSiteRole(siteRole)) {
+    return null;
+  }
+  if (siteRole === 'platform_admin') return 'PLATFORM_ADMIN';
+  if (siteRole === 'site_admin') return 'ENGINEER';
+  return 'READ_ONLY';
+}
+
 export type Permission =
   | 'tenant:read'
   | 'tenant:manage'
@@ -91,7 +131,8 @@ export interface VerifiedActor {
   email: string | null;
   tenantId: string;
   role: UserRole;
-  authSource: 'firebase_id_token' | 'hmac_session_cookie';
+  authSource: 'firebase_id_token' | 'hmac_session_cookie' | 'supabase_jwt';
+  siteIds?: readonly string[];
 }
 
 export class AuthorizationError extends Error {
